@@ -1041,6 +1041,17 @@ flowchart LR
 - Docker Engine v20.10+ and Docker Compose v2.0+ (or Docker Desktop).
 - *Note:* The Compose configuration is statically validated (`docker compose config`). Live runtime execution requires the Docker daemon to be running.
 
+#### Production Configuration Template
+Before starting the stack in production, initialize your configuration from the production template:
+```bash
+cp .env.production.example .env
+```
+Key production defaults configured in `.env.production.example`:
+- **Structured JSON Logging:** `LOG_FORMAT=json` is enabled across all containers for automated log collectors.
+- **Safe Network Bindings:** Services default to binding on `127.0.0.1` (`METRICS_BIND_IP`, `PROMETHEUS_BIND_IP`, `GRAFANA_BIND_IP`) to prevent unintended exposure on public network interfaces without an authenticating reverse proxy.
+- **Docker-to-Host Ollama Connectivity:** `devops-ai` configures `extra_hosts: ["host.docker.internal:host-gateway"]` and sets `OLLAMA_HOST=http://host.docker.internal:11434`, allowing containerized agents to connect directly to Ollama running on the host machine.
+- **Automated Healthchecks:** Health probes are declared for all three services (`devops-ai`, `prometheus`, and `grafana`) to enforce deterministic startup order and failure detection.
+
 #### Starting the Stack
 Launch the complete monitoring stack with a single command:
 ```bash
@@ -1053,23 +1064,26 @@ Verify container health and port bindings:
 ```bash
 docker compose ps
 ```
-The `prometheus` service depends on `devops-ai` reporting `healthy` via its internal healthcheck probe (`devops-ai health check`).
+The startup order is strictly orchestrated:
+1. `devops-ai` starts and evaluates readiness via its healthcheck probe (`devops-ai health check`).
+2. `prometheus` starts once `devops-ai` is healthy and verifies its own probe (`/-/healthy`).
+3. `grafana` starts once `prometheus` is healthy and verifies its API probe (`/api/health`).
 
 #### Accessing Monitoring Endpoints
-Once running, the services are accessible from your host browser:
-- **DevOps AI Metrics & Probes:** [http://localhost:9090](http://localhost:9090)
+By default, endpoints are bound to localhost (`127.0.0.1`) for local security:
+- **DevOps AI Metrics & Probes:** [http://127.0.0.1:9090](http://127.0.0.1:9090)
   - `/metrics` – Prometheus exposition format
   - `/healthz` – Liveness evaluation
   - `/readyz` – Storage and memory readiness probe
-- **Prometheus UI:** [http://localhost:9091](http://localhost:9091)
+- **Prometheus UI:** [http://127.0.0.1:9091](http://127.0.0.1:9091)
   - Navigate to **Status > Targets** to view the `devops-ai` scrape endpoint (`devops-ai:9090`).
   - *Note: Host port 9091 is mapped to container port 9090 to avoid port conflicts with the DevOps AI metrics server.*
-- **Grafana Dashboards:** [http://localhost:3000](http://localhost:3000)
-  - **Initial Credentials:** Username: `admin`, Password: `admin` (or configured via `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`).
+- **Grafana Dashboards:** [http://127.0.0.1:3000](http://127.0.0.1:3000)
+  - **Credentials:** Configured via `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD` in `.env` (defaults to `admin` / `admin` for local prototyping; MUST be changed in production).
   - **Dashboard:** Navigate to **Dashboards > DevOps AI > DevOps AI — Observability & Telemetry** for real-time visualization of generations, errors, provider latencies, and system health.
 
 #### Viewing Service Logs
-Stream logs across all services or target a specific container:
+Stream structured JSON logs across all services or target a specific container:
 ```bash
 # Follow logs for all services
 docker compose logs -f
@@ -1241,20 +1255,20 @@ docker run -d \
 By default, `docker-compose.yml` builds from local source (`devops-ai:local`). To deploy using the published GHCR image without rebuilding:
 
 ```bash
-# Specify the published GHCR image
+# 1. Copy and configure the production environment template
+cp .env.production.example .env
+
+# 2. Specify the published GHCR image
 export DEVOPS_AI_IMAGE=ghcr.io/<owner>/ai-assisted-devops:latest
 
-# Launch the monitoring stack with the remote image
+# 3. Launch the monitoring stack with the remote image
 docker compose up -d
 ```
 
-### 7. Secure Grafana Credential Configuration
-In production, override the default Grafana credentials using environment variables or a `.env` file:
-```bash
-export GRAFANA_ADMIN_USER="production_admin"
-export GRAFANA_ADMIN_PASSWORD="YourStrongSecurePassword123!"
-docker compose up -d
-```
+### 7. Secure Credentials and Network Isolation
+In production:
+- **Grafana Credentials:** Override the default credentials by setting `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD` in your `.env` file before launching.
+- **Port Exposure:** All ports default to `127.0.0.1` (`METRICS_BIND_IP`, `PROMETHEUS_BIND_IP`, `GRAFANA_BIND_IP`). Never expose Grafana or Prometheus publicly on `0.0.0.0` without an authenticating reverse proxy or VPN in front.
 
 ### 8. Creating and Pushing a Version Tag (Release Process)
 *(Note: Documented for release maintainers. Do not execute unless performing an authorized release).*

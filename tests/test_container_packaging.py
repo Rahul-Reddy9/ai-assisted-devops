@@ -151,6 +151,7 @@ def test_dockerfile_no_secrets_embedded(dockerfile_content: str):
 def test_dockerfile_container_environment_defaults(dockerfile_content: str):
     """Verify container environment variables set appropriate production defaults."""
     assert "APP_ENV=production" in dockerfile_content
+    assert 'LOG_FORMAT="json"' in dockerfile_content
     assert "METRICS_HOST=" in dockerfile_content
     assert "0.0.0.0" in dockerfile_content
     assert "METRICS_PORT=" in dockerfile_content

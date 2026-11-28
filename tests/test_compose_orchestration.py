@@ -73,6 +73,29 @@ def test_devops_ai_service_configuration(compose_data: dict):
     # Port mapping
     ports = [str(p) for p in svc.get("ports", [])]
     assert any("9090:9090" in p or "9090" in p for p in ports), "Must expose port 9090"
+    assert any("127.0.0.1" in p or "METRICS_BIND_IP" in p for p in ports), (
+        "devops-ai service must default to safe localhost binding (127.0.0.1)"
+    )
+
+    # Environment and networking
+    env = svc.get("environment", [])
+    env_str = str(env)
+    assert "LOG_FORMAT=json" in env_str, "devops-ai service must configure LOG_FORMAT=json"
+    assert "OLLAMA_HOST" in env_str, "devops-ai service must configure OLLAMA_HOST"
+    assert "PROMETHEUS_MULTIPROC_DIR" in env_str, (
+        "devops-ai service must configure PROMETHEUS_MULTIPROC_DIR"
+    )
+    assert "/app/data/metrics_spool" in env_str, (
+        "devops-ai service must persist multiprocess spool inside /app/data"
+    )
+    assert "METRICS_PROBE_INTERVAL_SECONDS" in env_str, (
+        "devops-ai service must configure METRICS_PROBE_INTERVAL_SECONDS"
+    )
+
+    extra_hosts = svc.get("extra_hosts", [])
+    assert any("host.docker.internal:host-gateway" in str(h) for h in extra_hosts), (
+        "devops-ai service must configure host.docker.internal in extra_hosts"
+    )
 
     # Health check
     assert "healthcheck" in svc, "devops-ai service must specify healthcheck"
@@ -95,6 +118,16 @@ def test_prometheus_service_configuration(compose_data: dict):
     assert any("9091:9090" in p for p in ports), (
         "Prometheus must map host port 9091 to container 9090 to avoid host collisions"
     )
+    assert any("127.0.0.1" in p or "PROMETHEUS_BIND_IP" in p for p in ports), (
+        "Prometheus service must default to safe localhost binding (127.0.0.1)"
+    )
+
+    # Health check
+    assert "healthcheck" in svc, "Prometheus service must specify healthcheck"
+    hc = svc["healthcheck"]
+    test_cmd = hc.get("test", [])
+    test_str = " ".join(test_cmd) if isinstance(test_cmd, list) else str(test_cmd)
+    assert "healthy" in test_str or "wget" in test_str, "Prometheus healthcheck must test endpoint"
 
     # Volumes
     volumes = [str(v) for v in svc.get("volumes", [])]
@@ -125,6 +158,16 @@ def test_grafana_service_configuration(compose_data: dict):
     # Port mapping: 3000:3000
     ports = [str(p) for p in svc.get("ports", [])]
     assert any("3000:3000" in p or "3000" in p for p in ports), "Must map port 3000"
+    assert any("127.0.0.1" in p or "GRAFANA_BIND_IP" in p for p in ports), (
+        "Grafana service must default to safe localhost binding (127.0.0.1)"
+    )
+
+    # Health check
+    assert "healthcheck" in svc, "Grafana service must specify healthcheck"
+    hc = svc["healthcheck"]
+    test_cmd = hc.get("test", [])
+    test_str = " ".join(test_cmd) if isinstance(test_cmd, list) else str(test_cmd)
+    assert "health" in test_str or "wget" in test_str, "Grafana healthcheck must test endpoint"
 
     # Configurable credentials via environment variables
     env = svc.get("environment", {})
@@ -202,3 +245,26 @@ def test_grafana_dashboard_provisioning_and_json():
     dashboard = json.loads(GRAFANA_DASHBOARD_JSON.read_text(encoding="utf-8"))
     assert "DevOps AI" in dashboard.get("title", ""), "Dashboard title must reference DevOps AI"
     assert len(dashboard.get("panels", [])) >= 5, "Dashboard must contain visualization panels"
+
+
+def test_env_production_example_structure():
+    """Verify .env.production.example template exists and defines production variables with placeholders."""
+    prod_env_path = REPO_ROOT / ".env.production.example"
+    assert prod_env_path.is_file(), f".env.production.example must exist at {prod_env_path}"
+    content = prod_env_path.read_text(encoding="utf-8")
+
+    # Required production settings
+    assert "APP_ENV=production" in content
+    assert "LOG_FORMAT=json" in content
+    assert "METRICS_BIND_IP=127.0.0.1" in content
+    assert "PROMETHEUS_BIND_IP=127.0.0.1" in content
+    assert "GRAFANA_BIND_IP=127.0.0.1" in content
+    assert "OLLAMA_HOST=http://host.docker.internal:11434" in content
+    assert "PROMETHEUS_MULTIPROC_DIR=/app/data/metrics_spool" in content
+    assert "METRICS_PROBE_INTERVAL_SECONDS=30.0" in content
+    assert "GRAFANA_ADMIN_USER=" in content
+    assert "GRAFANA_ADMIN_PASSWORD=" in content
+
+    # Ensure no unredacted live secrets are present
+    assert "AIzaSy" not in content, "Real Google API keys must not be in template"
+    assert "YOUR_GEMINI_API_KEY_HERE" in content

@@ -30,6 +30,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     APP_ENV=production \
+    LOG_FORMAT="json" \
     METRICS_HOST="0.0.0.0" \
     METRICS_PORT="9090" \
     INCIDENT_STORAGE_DIR="/app/.devops_ai/incidents" \
