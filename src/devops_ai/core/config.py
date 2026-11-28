@@ -3,6 +3,8 @@
 """Type-safe configuration management using Pydantic Settings."""
 
 from functools import lru_cache
+import os
+from pathlib import Path
 from typing import List, Literal, Optional
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -54,6 +56,34 @@ class Settings(BaseSettings):
     )
     health_check_timeout_seconds: float = Field(
         default=5.0, ge=0.5, le=60.0, description="Health probe timeout in seconds"
+    )
+    metrics_multiproc_dir: Optional[str] = Field(
+        default=None,
+        description="Optional shared directory for Prometheus multiprocess telemetry files",
+    )
+    metrics_probe_interval_seconds: float = Field(
+        default=30.0,
+        ge=5.0,
+        le=3600.0,
+        description="Interval in seconds for background infrastructure and provider health probing",
+    )
+    metrics_probe_max_backoff_seconds: float = Field(
+        default=300.0,
+        ge=5.0,
+        le=3600.0,
+        description="Maximum exponential backoff delay in seconds for persistent probe failures",
+    )
+    metrics_compaction_max_files: int = Field(
+        default=50,
+        ge=2,
+        le=10000,
+        description="Maximum retained closed multiprocess metric files before compaction",
+    )
+    metrics_compaction_min_age_seconds: float = Field(
+        default=60.0,
+        ge=0.0,
+        le=86400.0,
+        description="Minimum idle age in seconds before a closed metric file is eligible for compaction",
     )
 
     # Observability defaults (Phase 1 preserved)
@@ -378,3 +408,33 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Retrieve cached global settings instance."""
     return Settings()
+
+
+def configure_prometheus_multiproc_env() -> Optional[str]:
+    """Configure PROMETHEUS_MULTIPROC_DIR before prometheus_client is imported.
+
+    Checks PROMETHEUS_MULTIPROC_DIR, METRICS_MULTIPROC_DIR, and Settings(.env).
+    Returns the normalized directory path if multiprocess mode is enabled, else None.
+    """
+    raw_dir = (
+        os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        or os.environ.get("prometheus_multiproc_dir")
+        or os.environ.get("METRICS_MULTIPROC_DIR")
+    )
+    if not raw_dir:
+        try:
+            raw_dir = Settings().metrics_multiproc_dir
+        except Exception:
+            raw_dir = None
+
+    if not raw_dir or not str(raw_dir).strip():
+        return None
+
+    normalized = str(Path(str(raw_dir).strip()).expanduser())
+    try:
+        os.makedirs(normalized, exist_ok=True)
+    except OSError:
+        return None
+
+    os.environ["PROMETHEUS_MULTIPROC_DIR"] = normalized
+    return normalized

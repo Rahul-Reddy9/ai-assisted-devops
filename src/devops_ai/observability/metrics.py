@@ -2,9 +2,15 @@
 # Licensed under the Apache License, Version 2.0
 """Prometheus metrics registry, collectors, and low-cardinality telemetry."""
 
+import atexit
+import os
+from pathlib import Path
+import re
+import socket
 import threading
 import time
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
+import uuid
 from prometheus_client import (
     CollectorRegistry,
     Counter,
@@ -12,9 +18,48 @@ from prometheus_client import (
     Histogram,
     generate_latest,
 )
+import prometheus_client.mmap_dict as prometheus_mmap_dict
+from prometheus_client.multiprocess import MultiProcessCollector
+import prometheus_client.values as prometheus_values
+from devops_ai.core.config import get_settings
 from devops_ai.core.logging import get_logger
 
 logger = get_logger("observability.metrics")
+
+_SANITIZED_HOST = re.sub(r"[^a-zA-Z0-9]", "", socket.gethostname() or "node")[:12] or "node"
+_INSTANCE_NONCE = uuid.uuid4().hex[:8]
+
+
+def _on_fork_child() -> None:
+    """Refresh instance nonce in forked child processes to preserve uniqueness."""
+    global _INSTANCE_NONCE
+    _INSTANCE_NONCE = uuid.uuid4().hex[:8]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_on_fork_child)
+
+
+def get_instance_prefix() -> str:
+    """Return process/container-unique alphanumeric-hyphen prefix (no underscores)."""
+    return f"{_SANITIZED_HOST}-{_INSTANCE_NONCE}"
+
+
+def get_process_identity() -> str:
+    """Return globally unique, lock-free, fork-safe file identity."""
+    return f"{_SANITIZED_HOST}-{_INSTANCE_NONCE}-{os.getpid()}"
+
+
+# Bind custom process identity BEFORE creating any collectors so container PID 1s never collide.
+_MULTIPROCESS_MODE_ACTIVE = bool(getattr(prometheus_values.ValueClass, "_multiprocess", False))
+_INITIAL_MULTIPROC_DIR: Optional[str] = None
+if _MULTIPROCESS_MODE_ACTIVE:
+    prometheus_values.ValueClass = prometheus_values.MultiProcessValue(
+        process_identifier=get_process_identity
+    )
+    _INITIAL_MULTIPROC_DIR = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get(
+        "prometheus_multiproc_dir"
+    )
 
 # Dedicated registry to isolate application metrics from third-party libraries
 METRICS_REGISTRY = CollectorRegistry(auto_describe=True)
@@ -54,6 +99,7 @@ PROVIDER_HEALTH_GAUGE = Gauge(
     "Current health status of LLM providers (1 = healthy, 0 = unhealthy)",
     ["provider"],
     registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
 )
 
 PROVIDER_PROBE_LATENCY = Gauge(
@@ -61,18 +107,21 @@ PROVIDER_PROBE_LATENCY = Gauge(
     "Round-trip latency of the most recent provider health probe",
     ["provider"],
     registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
 )
 
 DOCKER_AVAILABLE_GAUGE = Gauge(
     "devops_ai_docker_available",
     "Docker daemon connectivity state (1 = reachable, 0 = unavailable)",
     registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
 )
 
 K8S_AVAILABLE_GAUGE = Gauge(
     "devops_ai_k8s_available",
     "Kubernetes cluster connectivity state (1 = reachable, 0 = unavailable)",
     registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
 )
 
 LOG_ANOMALIES_COUNTER = Counter(
@@ -86,12 +135,14 @@ SYSTEM_CPU_GAUGE = Gauge(
     "devops_ai_system_cpu_usage_percent",
     "Host system CPU utilization percentage",
     registry=METRICS_REGISTRY,
+    multiprocess_mode="livemostrecent",
 )
 
 SYSTEM_MEMORY_GAUGE = Gauge(
     "devops_ai_system_memory_usage_bytes",
     "Host system physical memory utilization in bytes",
     registry=METRICS_REGISTRY,
+    multiprocess_mode="livemostrecent",
 )
 
 # Phase 4 Incident Metrics
@@ -122,6 +173,7 @@ ACTIVE_INCIDENTS_GAUGE = Gauge(
     "Current active unresolved incidents count by severity",
     ["severity"],
     registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
 )
 
 # Phase 6 FinOps Metrics
@@ -177,6 +229,326 @@ FINOPS_SAVINGS_IDENTIFIED_DOLLARS = Counter(
 )
 
 
+_LIVE_MODES = ("liveall", "livemin", "livemax", "livesum", "livemostrecent")
+_LIVE_GAUGE_FILE_RE = re.compile(
+    r"^gauge_(?:liveall|livemin|livemax|livesum|livemostrecent)_([a-zA-Z0-9]+-[a-f0-9]+)-(\d+)\.db$"
+)
+_COMPACTABLE_FILE_RE = re.compile(
+    r"^(counter|histogram|gauge_mostrecent)_([a-zA-Z0-9-]+)\.db(?:\.staging)?$"
+)
+
+
+def is_multiprocess_enabled() -> bool:
+    """Return True only when prometheus_client initialized with MultiProcessValue."""
+    return _MULTIPROCESS_MODE_ACTIVE
+
+
+def get_multiproc_dir() -> Optional[str]:
+    """Return active multiprocess metrics directory if initialized in multiprocess mode.
+
+    Prevents reader/writer registry mismatch if environment variables are changed
+    after prometheus_client has already bound its ValueClass.
+    """
+    if not _MULTIPROCESS_MODE_ACTIVE:
+        return None
+
+    raw_dir = (
+        _INITIAL_MULTIPROC_DIR
+        or os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        or os.environ.get("prometheus_multiproc_dir")
+        or os.environ.get("METRICS_MULTIPROC_DIR")
+    )
+    if not raw_dir or not raw_dir.strip():
+        return None
+    resolved = str(Path(raw_dir.strip()).expanduser())
+    if os.path.isdir(resolved):
+        return resolved
+    return None
+
+
+def _is_process_alive(pid: int) -> bool:
+    """Check whether a local-namespace PID is currently active on Windows or POSIX.
+
+    Fails safe (returns True) on permission errors or ambiguous OS states so
+    metric files belonging to active processes are never deleted.
+    """
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            error_access_denied = 5
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+            if not handle:
+                return kernel32.GetLastError() == error_access_denied
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == still_active
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def cleanup_own_multiprocess_files(multiproc_dir: Optional[str] = None) -> int:
+    """Release this process's mmap handles and remove only its own live-gauge files.
+
+    Preserves cumulative counter, histogram, and mostrecent gauge files so
+    subsequent Prometheus scrapes do not lose CLI metrics.
+    """
+    target_dir = multiproc_dir or get_multiproc_dir()
+    own_id = get_process_identity()
+    try:
+        prometheus_values.close_all_multiprocess_files()
+    except Exception as exc:
+        logger.debug(f"Failed closing own multiprocess handles: {exc}")
+
+    if not target_dir or not os.path.isdir(target_dir):
+        return 0
+
+    removed = 0
+    for mode in _LIVE_MODES:
+        filepath = os.path.join(target_dir, f"gauge_{mode}_{own_id}.db")
+        if os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+                removed += 1
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                logger.debug(f"Deferred own live-gauge cleanup for '{filepath}': {exc}")
+    return removed
+
+
+if _MULTIPROCESS_MODE_ACTIVE:
+    atexit.register(cleanup_own_multiprocess_files)
+
+
+def prune_dead_multiprocess_files(multiproc_dir: Optional[str] = None) -> int:
+    """Instance-aware cleanup of live-gauge files belonging only to dead local-instance PIDs.
+
+    Never inspects the local OS PID table for foreign container/instance files,
+    never touches active processes, and preserves counter/histogram/mostrecent files.
+    """
+    target_dir = multiproc_dir or get_multiproc_dir()
+    if not target_dir or not os.path.isdir(target_dir):
+        return 0
+
+    try:
+        entries = os.listdir(target_dir)
+    except OSError as exc:
+        logger.debug(f"Failed to list multiprocess metrics dir '{target_dir}': {exc}")
+        return 0
+
+    local_prefix = get_instance_prefix()
+    files_by_pid: Dict[int, List[str]] = {}
+    for name in entries:
+        match = _LIVE_GAUGE_FILE_RE.match(name)
+        if not match:
+            continue
+        file_prefix = match.group(1)
+        if file_prefix != local_prefix:
+            # Never judge foreign container/instance PIDs using the local PID table
+            continue
+        pid = int(match.group(2))
+        files_by_pid.setdefault(pid, []).append(os.path.join(target_dir, name))
+
+    current_pid = os.getpid()
+    removed = 0
+    for pid, filepaths in files_by_pid.items():
+        if pid == current_pid or _is_process_alive(pid):
+            continue
+        for filepath in filepaths:
+            try:
+                os.remove(filepath)
+                removed += 1
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                logger.debug(f"Deferred cleanup for '{filepath}': {exc}")
+    return removed
+
+
+def _is_file_eligible_for_compaction(
+    filepath: str,
+    identity: str,
+    own_identity: str,
+    local_prefix: str,
+    min_age_seconds: float,
+    now_epoch: float,
+) -> bool:
+    """Return True if a closed metric file is safe to compact without racing writers."""
+    if identity == own_identity:
+        return False
+    if identity.startswith(local_prefix + "-"):
+        pid_tail = identity[len(local_prefix) + 1 :]
+        if pid_tail.isdigit() and _is_process_alive(int(pid_tail)):
+            return False
+    if not filepath.endswith(".staging") and min_age_seconds > 0:
+        try:
+            age = now_epoch - os.stat(filepath).st_mtime
+            if age < min_age_seconds:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def compact_multiprocess_files(
+    multiproc_dir: Optional[str] = None,
+    max_files: Optional[int] = None,
+    min_age_seconds: Optional[float] = None,
+) -> int:
+    """Explicit offline maintenance utility to compact closed multiprocess metric files.
+
+    IMPORTANT: Do NOT invoke automatically while external metric writers or readers
+    are active. Requires all metric writers and readers (MetricsServer and CLI
+    commands) to be stopped first, because POSIX rename/unlink detaches active
+    mmap descriptors and can raise FileNotFoundError in concurrent MultiProcessCollector scrapes.
+
+    Sums non-accumulated values per key for counters and histograms and preserves
+    latest timestamped samples for mostrecent gauges without compound accumulation.
+    Returns count of source files compacted and removed.
+    """
+    target_dir = multiproc_dir or get_multiproc_dir()
+    if not target_dir or not os.path.isdir(target_dir):
+        return 0
+
+    try:
+        settings = get_settings()
+        resolved_max = max_files if max_files is not None else settings.metrics_compaction_max_files
+        resolved_min_age = (
+            min_age_seconds
+            if min_age_seconds is not None
+            else settings.metrics_compaction_min_age_seconds
+        )
+    except Exception:
+        resolved_max = max_files if max_files is not None else 50
+        resolved_min_age = min_age_seconds if min_age_seconds is not None else 60.0
+
+    with _METRICS_CACHE._lock:
+        try:
+            names = os.listdir(target_dir)
+        except OSError as exc:
+            logger.debug(f"Compaction failed listing '{target_dir}': {exc}")
+            return 0
+
+        own_identity = get_process_identity()
+        local_prefix = get_instance_prefix()
+        now_epoch = time.time()
+
+        by_category: Dict[str, List[str]] = {
+            "counter": [],
+            "histogram": [],
+            "gauge_mostrecent": [],
+        }
+        eligible_db_count = 0
+        has_staging = False
+
+        for name in names:
+            match = _COMPACTABLE_FILE_RE.match(name)
+            if not match:
+                continue
+            category, identity = match.group(1), match.group(2)
+            full_path = os.path.join(target_dir, name)
+            if not _is_file_eligible_for_compaction(
+                full_path, identity, own_identity, local_prefix, resolved_min_age, now_epoch
+            ):
+                continue
+            by_category[category].append(full_path)
+            if name.endswith(".staging"):
+                has_staging = True
+            else:
+                eligible_db_count += 1
+
+        if eligible_db_count <= resolved_max and not has_staging:
+            return 0
+
+        compacted_removed = 0
+        for category, candidates in by_category.items():
+            if len(candidates) < 2 and not any(c.endswith(".staging") for c in candidates):
+                continue
+
+            staged: List[str] = []
+            for path in candidates:
+                if path.endswith(".staging"):
+                    staged.append(path)
+                    continue
+                staging_path = f"{path}.staging"
+                try:
+                    os.rename(path, staging_path)
+                    staged.append(staging_path)
+                except (FileNotFoundError, PermissionError, OSError) as exc:
+                    logger.debug(f"Skipping locked/active file during compaction '{path}': {exc}")
+
+            if not staged:
+                continue
+
+            merged_entries: Dict[str, Tuple[float, float]] = {}
+            for sf in staged:
+                try:
+                    rows = prometheus_mmap_dict.MmapedDict.read_all_values_from_file(sf)
+                except Exception as exc:
+                    logger.warning(f"Skipping unreadable file during compaction '{sf}': {exc}")
+                    continue
+                for key, value, ts, _ in rows:
+                    if category == "gauge_mostrecent":
+                        prev = merged_entries.get(key)
+                        cur_ts = float(ts or 0.0)
+                        if prev is None or cur_ts >= prev[1]:
+                            merged_entries[key] = (float(value), cur_ts)
+                    else:
+                        prev_val = merged_entries.get(key, (0.0, 0.0))[0]
+                        merged_entries[key] = (prev_val + float(value), 0.0)
+
+            if merged_entries:
+                nonce = uuid.uuid4().hex[:8]
+                tmp_path = os.path.join(target_dir, f"{category}_compacted-{nonce}.tmp")
+                final_path = os.path.join(target_dir, f"{category}_compacted-{nonce}.db")
+                out_mmap = prometheus_mmap_dict.MmapedDict(tmp_path)
+                try:
+                    for key, (val, ts) in merged_entries.items():
+                        out_mmap.write_value(key, val, ts)
+                finally:
+                    out_mmap.close()
+                os.replace(tmp_path, final_path)
+
+            for sf in staged:
+                try:
+                    os.remove(sf)
+                    compacted_removed += 1
+                except (FileNotFoundError, PermissionError, OSError) as exc:
+                    logger.debug(f"Failed removing staged compaction file '{sf}': {exc}")
+
+        if compacted_removed > 0:
+            _METRICS_CACHE._cached_bytes = b""
+        return compacted_removed
+
+
 class MetricsCache:
     """Thread-safe cached metrics exposition to avoid blocking on Prometheus scrapes."""
 
@@ -195,7 +567,20 @@ class MetricsCache:
                 or (now - self._last_collected) >= self.ttl_seconds
             ):
                 update_system_metrics()
-                self._cached_bytes = generate_latest(METRICS_REGISTRY)
+                multiproc_dir = get_multiproc_dir()
+                if multiproc_dir:
+                    try:
+                        # Fresh registry avoids duplicate timeseries with METRICS_REGISTRY
+                        mp_registry = CollectorRegistry(auto_describe=True)
+                        MultiProcessCollector(mp_registry, path=multiproc_dir)
+                        self._cached_bytes = generate_latest(mp_registry)
+                    except ValueError as exc:
+                        logger.debug(
+                            f"Multiprocess collection fallback for '{multiproc_dir}': {exc}"
+                        )
+                        self._cached_bytes = generate_latest(METRICS_REGISTRY)
+                else:
+                    self._cached_bytes = generate_latest(METRICS_REGISTRY)
                 self._last_collected = now
             return self._cached_bytes
 

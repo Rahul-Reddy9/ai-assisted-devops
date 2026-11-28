@@ -12,6 +12,37 @@ from devops_ai.llm.base import BaseLLMProvider
 logger = get_logger("llm.gemini")
 
 
+_PLACEHOLDER_PREFIXES = ("your_", "change_me", "replace_", "example_")
+_PLACEHOLDER_EXACT = frozenset(
+    {
+        "placeholder",
+        "changeme",
+        "your-api-key",
+        "your_api_key",
+        "your_gemini_api_key_here",
+        "none",
+        "null",
+        "n/a",
+        "na",
+    }
+)
+
+
+def is_placeholder_api_key(key: Optional[str]) -> bool:
+    """Return True if key is missing, blank, or an obvious template placeholder."""
+    if not key or not key.strip():
+        return True
+    cleaned = key.strip()
+    lowered = cleaned.lower()
+    if lowered in _PLACEHOLDER_EXACT:
+        return True
+    if any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES):
+        return True
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return True
+    return False
+
+
 class GeminiProvider(BaseLLMProvider):
     """Hosted LLM provider utilizing Google GenAI SDK with SecretStr masking."""
 
@@ -19,10 +50,25 @@ class GeminiProvider(BaseLLMProvider):
         self,
         model: Optional[str] = None,
         timeout: Optional[float] = None,
+        reuse_client: bool = False,
     ) -> None:
         settings = get_settings()
         self._model = model or settings.gemini_model
         self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
+        self._reuse_client = reuse_client
+        self._cached_client: Any = None
+
+    def close(self) -> None:
+        """Close any cached Google GenAI client HTTP connection pool."""
+        client = self._cached_client
+        self._cached_client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(f"Failed closing Gemini client: {exc}")
 
     @property
     def provider_name(self) -> str:
@@ -41,7 +87,7 @@ class GeminiProvider(BaseLLMProvider):
         if not settings.google_api_key:
             return False
         raw_key = settings.google_api_key.get_secret_value()
-        return bool(raw_key and raw_key.strip())
+        return not is_placeholder_api_key(raw_key)
 
     def _get_raw_key(self) -> str:
         settings = get_settings()
@@ -127,19 +173,37 @@ class GeminiProvider(BaseLLMProvider):
         if not verify_remote:
             return True
 
+        client: Any = None
+        should_close_after = False
         try:
             from google import genai
             from google.genai import types
 
-            raw_key = self._get_raw_key()
-            check_timeout_ms = min(int(self._timeout * 1000), 5000)
-            client = genai.Client(
-                api_key=raw_key,
-                http_options=types.HttpOptions(timeout=check_timeout_ms),
-            )
+            if self._reuse_client and self._cached_client is not None:
+                client = self._cached_client
+            else:
+                raw_key = self._get_raw_key()
+                check_timeout_ms = min(int(self._timeout * 1000), 5000)
+                client = genai.Client(
+                    api_key=raw_key,
+                    http_options=types.HttpOptions(timeout=check_timeout_ms),
+                )
+                if self._reuse_client:
+                    self._cached_client = client
+                else:
+                    should_close_after = True
+
             client.models.get(model=self._model)
             return True
         except Exception as e:
             sanitized_err = self._sanitize_message(str(e))
             logger.debug(f"Gemini remote verification failed: {sanitized_err}")
             return False
+        finally:
+            if should_close_after and client is not None:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as close_exc:
+                        logger.debug(f"Failed closing transient Gemini client: {close_exc}")

@@ -3,9 +3,13 @@
 """Telemetry prober and health monitor for Ollama and Gemini LLM providers."""
 
 from dataclasses import dataclass
+import threading
 import time
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
+from devops_ai.core.config import get_settings
 from devops_ai.core.logging import get_logger
+from devops_ai.llm.base import BaseLLMProvider
+from devops_ai.llm.gemini_provider import GeminiProvider
 from devops_ai.llm.router import LLMRouter
 from devops_ai.observability.metrics import record_provider_health
 
@@ -27,6 +31,40 @@ class ProviderTelemetry:
 class ProviderMonitor:
     """Probes LLM providers, records latency, and updates Prometheus telemetry."""
 
+    def __init__(self) -> None:
+        self._providers: Dict[str, BaseLLMProvider] = {}
+        self._lock = threading.Lock()
+
+    def _get_provider(
+        self,
+        safe_name: str,
+        timeout: Optional[float] = None,
+    ) -> BaseLLMProvider:
+        """Return cached provider instance for safe_name, creating lazily if needed."""
+        with self._lock:
+            provider = self._providers.get(safe_name)
+            if provider is None:
+                provider = LLMRouter.get_provider(provider_name=safe_name, timeout=timeout)
+                if isinstance(provider, GeminiProvider):
+                    provider._reuse_client = True
+                self._providers[safe_name] = provider
+            elif timeout is not None and hasattr(provider, "_timeout"):
+                provider._timeout = timeout
+            return provider
+
+    def close(self) -> None:
+        """Close all cached provider clients cleanly."""
+        with self._lock:
+            providers = list(self._providers.values())
+            self._providers.clear()
+        for provider in providers:
+            close_fn = getattr(provider, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(f"Failed closing cached provider client: {exc}")
+
     def probe_provider(
         self,
         provider_name: str,
@@ -41,13 +79,17 @@ class ProviderMonitor:
         host_endpoint: Optional[str] = None
 
         try:
-            provider = LLMRouter.get_provider(provider_name=safe_name, timeout=timeout)
+            provider = self._get_provider(safe_name, timeout=timeout)
             model_name = provider.model_name
             host_endpoint = provider.host
 
-            is_healthy = provider.check_health(verify_remote=True)
-            if not is_healthy:
-                err_msg = f"Provider '{safe_name}' remote verification check failed."
+            if safe_name == "gemini" and not provider.is_configured():
+                is_healthy = False
+                err_msg = "Provider 'gemini' API key is missing or placeholder."
+            else:
+                is_healthy = provider.check_health(verify_remote=True)
+                if not is_healthy:
+                    err_msg = f"Provider '{safe_name}' remote verification check failed."
         except Exception as e:
             err_msg = str(e)
             logger.debug(f"Provider '{safe_name}' probe failed: {e}")
@@ -64,9 +106,29 @@ class ProviderMonitor:
             error_message=err_msg,
         )
 
-    def probe_all(self, timeout: Optional[float] = None) -> Dict[str, ProviderTelemetry]:
-        """Probe all supported LLM providers and record telemetry."""
+    def probe_all(
+        self,
+        timeout: Optional[float] = None,
+        active_only: bool = False,
+    ) -> Dict[str, ProviderTelemetry]:
+        """Probe supported LLM providers and record telemetry.
+
+        When active_only is True, skips providers that are neither the default
+        active provider nor enabled for fallback (avoiding wasted external probes).
+        """
+        targets: Tuple[str, ...] = ("ollama", "gemini")
+        if active_only:
+            try:
+                settings = get_settings()
+                active = settings.default_llm_provider.lower().strip()
+                if settings.enable_llm_fallback:
+                    targets = ("ollama", "gemini")
+                elif active in ("ollama", "gemini"):
+                    targets = (active,)
+            except Exception:
+                targets = ("ollama", "gemini")
+
         results: Dict[str, ProviderTelemetry] = {}
-        for prov in ("ollama", "gemini"):
+        for prov in targets:
             results[prov] = self.probe_provider(prov, timeout=timeout)
         return results

@@ -235,3 +235,33 @@ def test_finops_agent_settings():
 
     with pytest.raises(ValidationError):
         Settings(finops_agent_min_savings_threshold=-1.0)
+
+
+def test_observability_multiprocess_and_poller_settings():
+    """Verify defaults and validation bounds for multiprocess spool, compaction, and poller settings."""
+    defaults = Settings()
+    assert defaults.metrics_multiproc_dir is None
+    assert defaults.metrics_probe_interval_seconds == 30.0
+    assert defaults.metrics_probe_max_backoff_seconds == 300.0
+    assert defaults.metrics_compaction_max_files == 50
+    assert defaults.metrics_compaction_min_age_seconds == 60.0
+
+    custom = Settings(
+        metrics_multiproc_dir="/app/data/metrics_spool",
+        metrics_probe_interval_seconds=60.0,
+        metrics_probe_max_backoff_seconds=120.0,
+        metrics_compaction_max_files=20,
+        metrics_compaction_min_age_seconds=15.0,
+    )
+    assert custom.metrics_multiproc_dir == "/app/data/metrics_spool"
+    assert custom.metrics_probe_interval_seconds == 60.0
+    assert custom.metrics_probe_max_backoff_seconds == 120.0
+    assert custom.metrics_compaction_max_files == 20
+    assert custom.metrics_compaction_min_age_seconds == 15.0
+
+    with pytest.raises(ValidationError):
+        Settings(metrics_probe_interval_seconds=1.0)
+    with pytest.raises(ValidationError):
+        Settings(metrics_probe_interval_seconds=5000.0)
+    with pytest.raises(ValidationError):
+        Settings(metrics_compaction_max_files=1)

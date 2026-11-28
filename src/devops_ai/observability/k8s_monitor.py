@@ -4,6 +4,8 @@
 
 from dataclasses import dataclass, field
 import datetime
+import os
+from pathlib import Path
 from typing import List, Optional
 
 from devops_ai.core.logging import _scrub_secrets, get_logger
@@ -49,10 +51,40 @@ class K8sMonitor:
         self._config_loaded = False
         self._api_client = None
 
+    def close(self) -> None:
+        """Close any cached Kubernetes ApiClient HTTP pools and threads."""
+        client_obj = self._api_client
+        self._api_client = None
+        self._config_loaded = False
+        if client_obj is not None:
+            close_fn = getattr(client_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(f"Failed closing Kubernetes ApiClient: {exc}")
+
+    def _has_candidate_config(self) -> bool:
+        """Check whether an in-cluster token or kubeconfig file exists before parsing."""
+        if Path("/var/run/secrets/kubernetes.io/serviceaccount/token").is_file():
+            return True
+        if self.kubeconfig_path and Path(self.kubeconfig_path).expanduser().is_file():
+            return True
+        env_kubeconfig = os.environ.get("KUBECONFIG", "")
+        if env_kubeconfig:
+            for item in env_kubeconfig.split(os.pathsep):
+                if item.strip() and Path(item.strip()).expanduser().is_file():
+                    return True
+        default_kube = Path.home() / ".kube" / "config"
+        return default_kube.is_file()
+
     def _load_client(self) -> bool:
         """Attempt to configure Kubernetes client safely."""
         if self._config_loaded:
             return True
+
+        if not self._has_candidate_config():
+            return False
 
         try:
             from kubernetes import client, config  # type: ignore[import-untyped]
