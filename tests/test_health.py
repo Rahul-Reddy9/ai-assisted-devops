@@ -419,13 +419,15 @@ def test_http_server_concurrent_burst_conserves_all_permits():
         assert len(statuses) == 12
         assert all(code in (200, 503) for code in statuses)
 
-        # All 3 semaphore permits must be free once all burst threads finish
+        # All 3 semaphore permits must be released once finishing handler threads complete teardown
         assert server._server is not None
         acquired = 0
-        for _ in range(3):
-            if server._server._request_semaphore.acquire(blocking=False):
-                acquired += 1
+        deadline = time.monotonic() + 2.0
         try:
+            for _ in range(3):
+                remaining = max(0.0, deadline - time.monotonic())
+                if server._server._request_semaphore.acquire(timeout=remaining):
+                    acquired += 1
             assert acquired == 3
         finally:
             for _ in range(acquired):
