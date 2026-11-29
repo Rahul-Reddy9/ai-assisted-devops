@@ -51,17 +51,17 @@ def test_dockerfile_multi_stage_structure(dockerfile_content: str):
     runtime_stage = from_matches[-1]
 
     # Validate builder stage
-    assert re.search(r"python:3\.(1[0-9])-slim", builder_stage[0], re.IGNORECASE), (
-        f"Builder base image must be a supported Python slim image, got: {builder_stage[0]}"
-    )
+    assert re.search(
+        r"python:3\.(1[0-9])-slim@sha256:[0-9a-f]{64}$", builder_stage[0], re.IGNORECASE
+    ), f"Builder base image must pin python slim to a sha256 digest, got: {builder_stage[0]}"
     assert builder_stage[1].lower() == "builder", (
         f"First stage must be named 'builder', got: {builder_stage[1]}"
     )
 
     # Validate runtime stage
-    assert re.search(r"python:3\.(1[0-9])-slim", runtime_stage[0], re.IGNORECASE), (
-        f"Runtime base image must be a supported Python slim image, got: {runtime_stage[0]}"
-    )
+    assert re.search(
+        r"python:3\.(1[0-9])-slim@sha256:[0-9a-f]{64}$", runtime_stage[0], re.IGNORECASE
+    ), f"Runtime base image must pin python slim to a sha256 digest, got: {runtime_stage[0]}"
     assert runtime_stage[1].lower() == "runtime", (
         f"Final stage must be named 'runtime', got: {runtime_stage[1]}"
     )

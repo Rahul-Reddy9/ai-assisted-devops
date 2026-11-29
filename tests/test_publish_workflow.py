@@ -3,6 +3,7 @@
 """Tests for GitHub Container Registry (GHCR) publishing workflow and release configuration."""
 
 from pathlib import Path
+import re
 import pytest
 import yaml
 
@@ -58,19 +59,29 @@ def test_publish_workflow_triggers(publish_workflow: dict):
 
 
 def test_publish_workflow_permissions_and_concurrency(publish_workflow: dict):
-    """Verify minimal permissions (contents: read, packages: write) and concurrency."""
+    """Verify minimal permissions (including attestation) and non-canceling concurrency."""
     perms = publish_workflow.get("permissions", {})
     assert perms.get("contents") == "read", "Workflow must restrict contents permission to 'read'"
     assert perms.get("packages") == "write", (
         "Workflow requires 'packages: write' to publish to GHCR"
     )
+    assert perms.get("id-token") == "write", (
+        "Workflow requires 'id-token: write' for Sigstore OIDC build provenance attestation"
+    )
+    assert perms.get("attestations") == "write", (
+        "Workflow requires 'attestations: write' to publish provenance attestations"
+    )
 
-    # Ensure no overly broad permissions
-    assert len(perms) == 2, (
-        f"Workflow should only define contents and packages permissions, got: {perms}"
+    # Ensure no overly broad permissions beyond the four justified keys
+    expected_perm_keys = {"contents", "packages", "id-token", "attestations"}
+    assert set(perms.keys()) == expected_perm_keys, (
+        f"Workflow permissions must be strictly {expected_perm_keys}, got: {perms}"
     )
 
     assert "concurrency" in publish_workflow, "Workflow must define concurrency management"
+    assert publish_workflow["concurrency"].get("cancel-in-progress") is False, (
+        "Publish workflow concurrency must set cancel-in-progress: false to avoid aborting releases"
+    )
 
 
 def test_publish_job_steps_and_actions(publish_workflow: dict):
@@ -197,3 +208,58 @@ def test_compose_published_image_compatibility(compose_data: dict):
     # Verify build configuration is preserved
     assert "build" in svc, "Build configuration must remain in docker-compose.yml"
     assert svc["build"]["context"] == ".", "Build context must remain '.'"
+
+
+def test_publish_actions_pinned_to_commit_sha(publish_workflow: dict):
+    """Verify every third-party GitHub Action in publish.yml is pinned to a 40-char commit SHA."""
+    sha_pattern = re.compile(r"^[^/@]+/[^/@]+@[0-9a-f]{40}$")
+    steps = publish_workflow["jobs"]["publish"].get("steps", [])
+    for step in steps:
+        uses = step.get("uses")
+        if uses:
+            assert sha_pattern.match(uses), (
+                f"Action '{uses}' in publish workflow must be pinned to a 40-char commit SHA"
+            )
+
+
+def test_publish_sbom_provenance_and_trivy_gate(publish_workflow: dict):
+    """Verify SBOM, provenance attestation, and pre-push Trivy CRITICAL vulnerability gating."""
+    steps = publish_workflow["jobs"]["publish"].get("steps", [])
+
+    # Build and push must enable SBOM and max-mode provenance
+    build_step = next((s for s in steps if "docker/build-push-action" in s.get("uses", "")), None)
+    assert build_step is not None
+    build_with = build_step.get("with", {})
+    assert build_with.get("sbom") is True, "Buildx must generate SBOM (sbom: true)"
+    assert build_with.get("provenance") == "mode=max", (
+        "Buildx must emit SLSA provenance in mode=max"
+    )
+
+    # Signed provenance attestation via actions/attest-build-provenance
+    attest_step = next(
+        (s for s in steps if "actions/attest-build-provenance" in s.get("uses", "")), None
+    )
+    assert attest_step is not None, "Publish workflow must attest build provenance"
+    attest_with = attest_step.get("with", {})
+    assert attest_with.get("push-to-registry") is True
+    assert "steps.push.outputs.digest" in str(attest_with.get("subject-digest", ""))
+
+    # Trivy reporting (HIGH,CRITICAL) and gating (CRITICAL) must run BEFORE push
+    trivy_indices = [
+        idx for idx, s in enumerate(steps) if "aquasecurity/trivy-action" in s.get("uses", "")
+    ]
+    push_idx = next(
+        idx for idx, s in enumerate(steps) if "docker/build-push-action" in s.get("uses", "")
+    )
+    assert len(trivy_indices) == 2, "Expected Trivy reporting step and CRITICAL gate step"
+    assert all(idx < push_idx for idx in trivy_indices), (
+        "Trivy container vulnerability scans must run before pushing to GHCR"
+    )
+
+    report_with = steps[trivy_indices[0]].get("with", {})
+    gate_with = steps[trivy_indices[1]].get("with", {})
+    assert str(report_with.get("exit-code")) == "0"
+    assert "HIGH" in str(report_with.get("severity", ""))
+    assert str(gate_with.get("exit-code")) == "1"
+    assert gate_with.get("severity") == "CRITICAL"
+    assert gate_with.get("ignore-unfixed") is False

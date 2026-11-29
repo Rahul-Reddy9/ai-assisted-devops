@@ -6,7 +6,10 @@
 # ==============================================================================
 # Stage 1: Build the distribution wheel
 # ==============================================================================
-FROM python:3.11-slim AS builder
+# Pinned to verified multi-arch OCI index digest (3.11.18-slim-trixie).
+# Refresh quarterly or on base security updates via:
+#   docker buildx imagetools inspect python:3.11-slim
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS builder
 
 WORKDIR /build
 
@@ -23,7 +26,8 @@ RUN python -m build --wheel --no-isolation
 # ==============================================================================
 # Stage 2: Hardened, minimal non-root runtime image
 # ==============================================================================
-FROM python:3.11-slim AS runtime
+# Keep digest synchronized with builder stage above.
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS runtime
 
 # Set security and operational environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \

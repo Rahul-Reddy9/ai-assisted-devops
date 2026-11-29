@@ -3,6 +3,7 @@
 """Tests for GitHub Actions CI pipeline configuration and quality gates."""
 
 from pathlib import Path
+import re
 import pytest
 import yaml
 
@@ -156,3 +157,20 @@ def test_security_job_configuration(ci_workflow: dict):
     assert "PYSEC-2026-3813" in audit_cmd
     assert "PYSEC-2026-3814" in audit_cmd
     assert "PYSEC-2026-3815" in audit_cmd
+
+    # Security install step must include production [observability] extras matching Dockerfile
+    assert any(".[observability]" in cmd for cmd in step_commands), (
+        "Security job must install '.[observability]' to audit production container dependencies"
+    )
+
+
+def test_ci_actions_pinned_to_commit_sha(ci_workflow: dict):
+    """Verify every third-party GitHub Action in CI is pinned to a full 40-char commit SHA."""
+    sha_pattern = re.compile(r"^[^/@]+/[^/@]+@[0-9a-f]{40}$")
+    for job_name, job_cfg in ci_workflow.get("jobs", {}).items():
+        for step in job_cfg.get("steps", []):
+            uses = step.get("uses")
+            if uses:
+                assert sha_pattern.match(uses), (
+                    f"Action '{uses}' in CI job '{job_name}' must be pinned to a 40-char commit SHA"
+                )
