@@ -9,7 +9,7 @@ from devops_ai.core.exceptions import (
     EmbeddingDimensionMismatchError,
     EmbeddingProviderError,
 )
-from devops_ai.core.logging import get_logger, scrub_secrets
+from devops_ai.core.logging import get_logger, redact_url_credentials, scrub_secrets
 from devops_ai.rag.embeddings.base import BaseEmbeddingProvider
 
 logger = get_logger("rag.embeddings.ollama")
@@ -79,7 +79,8 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
             return True
         except Exception as e:
             sanitized = scrub_secrets(str(e))
-            logger.debug(f"Ollama health check probe failed at '{self._host}': {sanitized}")
+            safe_host = redact_url_credentials(self._host)
+            logger.debug(f"Ollama health check probe failed at '{safe_host}': {sanitized}")
             return False
 
     def embed_text(self, text: str) -> List[float]:
@@ -110,9 +111,10 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
             raise
         except Exception as e:
             sanitized = scrub_secrets(str(e))
+            safe_host = redact_url_credentials(self._host)
             logger.error(f"Ollama embedding failure on '{self._model}': {sanitized}")
             raise EmbeddingProviderError(
-                f"Ollama embedding request failed at '{self._host}' with model '{self._model}': {sanitized}",
+                f"Ollama embedding request failed at '{safe_host}' with model '{self._model}': {sanitized}",
                 provider=self.provider_name,
             ) from e
 
@@ -152,8 +154,9 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
             raise
         except Exception as e:
             sanitized = scrub_secrets(str(e))
+            safe_host = redact_url_credentials(self._host)
             logger.error(f"Ollama batch embedding failure on '{self._model}': {sanitized}")
             raise EmbeddingProviderError(
-                f"Ollama batch embedding request failed at '{self._host}' with model '{self._model}': {sanitized}",
+                f"Ollama batch embedding request failed at '{safe_host}' with model '{self._model}': {sanitized}",
                 provider=self.provider_name,
             ) from e

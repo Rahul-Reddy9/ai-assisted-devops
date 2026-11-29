@@ -239,3 +239,34 @@ def test_ollama_embedding_provider_accepts_valid_hosts():
 
     p_ipv6 = OllamaEmbeddingProvider(model="nomic-embed-text", host="http://[::1]:11434/")
     assert p_ipv6.host == "http://[::1]:11434"
+
+
+def test_ollama_embedding_provider_redacts_url_credentials_in_errors(caplog):
+    from unittest.mock import MagicMock, patch
+    from devops_ai.core.exceptions import EmbeddingProviderError
+
+    mock_client = MagicMock()
+    mock_client.embed.side_effect = RuntimeError("Timeout connecting to ollama")
+    mock_client.tags.side_effect = RuntimeError("Tags probe timed out")
+
+    provider = OllamaEmbeddingProvider(
+        model="nomic-embed-text",
+        host="http://svc:topsecret123@ollama.internal:11434/api?token=xyz",
+    )
+    with (
+        caplog.at_level("DEBUG", logger="devops_ai.rag.embeddings.ollama"),
+        patch.object(provider, "_get_client", return_value=mock_client),
+    ):
+        assert provider.check_health() is False
+        assert "topsecret123" not in caplog.text
+        assert "svc:" not in caplog.text
+
+        with pytest.raises(EmbeddingProviderError) as exc_single:
+            provider.embed_text("hello")
+        assert "topsecret123" not in str(exc_single.value)
+        assert "http://ollama.internal:11434" in str(exc_single.value)
+
+        with pytest.raises(EmbeddingProviderError) as exc_batch:
+            provider.embed_batch(["hello"])
+        assert "topsecret123" not in str(exc_batch.value)
+        assert "http://ollama.internal:11434" in str(exc_batch.value)

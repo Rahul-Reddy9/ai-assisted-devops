@@ -1,0 +1,212 @@
+# Copyright 2026 Rahul Reddy
+# Licensed under the Apache License, Version 2.0
+"""FastAPI application factory, security middleware, and standardized exception handling."""
+
+from contextlib import asynccontextmanager
+from typing import Optional
+import uuid
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from devops_ai import __version__
+from devops_ai.api.auth import APIHTTPError
+from devops_ai.api.deps import APIContainer
+from devops_ai.api.jobs import JobNotFoundError, JobQueueFullError
+from devops_ai.api.routes import v1_router
+from devops_ai.api.schemas import ErrorDetail, ErrorResponse
+from devops_ai.api.security import sanitize_error_message
+from devops_ai.core.config import Settings, get_settings
+from devops_ai.core.exceptions import (
+    AgentLimitExceededError,
+    AgentNotFoundError,
+    AgentSecurityError,
+    BillingDataError,
+    ConcurrencyConflictError,
+    ConfigurationError,
+    DatasetValidationError,
+    DevOpsAIError,
+    DocumentFormatError,
+    DocumentSecurityError,
+    DocumentSizeLimitError,
+    EmbeddingProviderError,
+    IncidentNotFoundError,
+    LLMProviderError,
+    ObservabilityError,
+    RepositoryLockError,
+    ResourceNotFoundError,
+    VectorStoreError,
+)
+from devops_ai.core.logging import _scrub_secrets, get_logger
+
+logger = get_logger("api.app")
+
+_NO_STORE_PREFIXES = ("/api/v1/auth", "/api/v1/jobs", "/api/v1/health/details")
+
+
+def _error_response(
+    request: Request,
+    status_code: int,
+    code: str,
+    message: str,
+    headers: Optional[dict] = None,
+) -> JSONResponse:
+    req_id = getattr(request.state, "request_id", "unknown")
+    payload = ErrorResponse(
+        error=ErrorDetail(
+            code=code,
+            message=sanitize_error_message(message),
+            request_id=req_id,
+        )
+    )
+    resp_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+        "X-Request-ID": req_id,
+    }
+    if headers:
+        resp_headers.update(headers)
+    return JSONResponse(status_code=status_code, content=payload.model_dump(), headers=resp_headers)
+
+
+def _map_devops_ai_error(exc: DevOpsAIError) -> int:
+    if isinstance(exc, ConfigurationError):
+        return 400
+    if isinstance(exc, (AgentSecurityError, DocumentSecurityError)):
+        return 403
+    if isinstance(
+        exc,
+        (IncidentNotFoundError, AgentNotFoundError, ResourceNotFoundError, JobNotFoundError),
+    ):
+        return 404
+    if isinstance(exc, ConcurrencyConflictError):
+        return 409
+    if isinstance(exc, DocumentSizeLimitError):
+        return 413
+    if isinstance(exc, (DocumentFormatError, DatasetValidationError, BillingDataError)):
+        return 422
+    if isinstance(exc, JobQueueFullError):
+        return 429
+    if isinstance(
+        exc,
+        (LLMProviderError, EmbeddingProviderError, VectorStoreError, ObservabilityError),
+    ):
+        return 502
+    if isinstance(exc, (RepositoryLockError, AgentLimitExceededError)):
+        return 503
+    return 500
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    """Create and configure the FastAPI dashboard backend application."""
+    resolved_settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        container = APIContainer.build(resolved_settings)
+        app_instance.state.container = container
+        try:
+            yield
+        finally:
+            container.close()
+
+    is_prod = resolved_settings.app_env == "production"
+    app = FastAPI(
+        title="DevOps AI Platform API",
+        description="Authenticated control and observability API over the DevOps AI engine.",
+        version=__version__,
+        openapi_url=None if is_prod else "/api/v1/openapi.json",
+        docs_url=None if is_prod else "/api/v1/docs",
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(resolved_settings.api_cors_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"],
+    )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        request_id = str(uuid.uuid4())
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Request-ID", request_id)
+        if request.url.path.startswith(_NO_STORE_PREFIXES):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(APIHTTPError)
+    async def api_http_error_handler(request: Request, exc: APIHTTPError) -> JSONResponse:
+        return _error_response(
+            request=request,
+            status_code=exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(DevOpsAIError)
+    async def devops_ai_error_handler(request: Request, exc: DevOpsAIError) -> JSONResponse:
+        status_code = _map_devops_ai_error(exc)
+        headers = {"Retry-After": "5"} if isinstance(exc, JobQueueFullError) else None
+        return _error_response(
+            request=request,
+            status_code=status_code,
+            code=exc.code,
+            message=exc.message,
+            headers=headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        first_err = exc.errors()[0] if exc.errors() else {"msg": "Invalid request payload"}
+        loc = ".".join(str(p) for p in first_err.get("loc", []))
+        msg = (
+            f"{loc}: {first_err.get('msg', 'Validation error')}"
+            if loc
+            else str(first_err.get("msg", "Validation error"))
+        )
+        return _error_response(
+            request=request,
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message=msg,
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def starlette_http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        return _error_response(
+            request=request,
+            status_code=exc.status_code,
+            code=f"HTTP_{exc.status_code}",
+            message=str(exc.detail or "HTTP error"),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(f"Unhandled API exception ({type(exc).__name__}): {_scrub_secrets(str(exc))}")
+        return _error_response(
+            request=request,
+            status_code=500,
+            code="INTERNAL_SERVER_ERROR",
+            message="Internal Server Error",
+        )
+
+    app.include_router(v1_router)
+    return app

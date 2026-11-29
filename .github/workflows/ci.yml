@@ -65,7 +65,7 @@ jobs:
       - name: Install Package & Test Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,full]"
+          python -m pip install -e ".[dev,full,api]"
 
       - name: Run Full Pytest Suite
         env:

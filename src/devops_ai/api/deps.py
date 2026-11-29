@@ -1,0 +1,91 @@
+# Copyright 2026 Rahul Reddy
+# Licensed under the Apache License, Version 2.0
+"""Dependency container holding shared thread-safe API services."""
+
+from dataclasses import dataclass
+
+from devops_ai.api.db import (
+    AuditLogRepository,
+    DashboardDB,
+    JobRepository,
+    SessionRepository,
+    UserRepository,
+)
+from devops_ai.api.jobs import JobManager
+from devops_ai.api.security import LoginRateLimiter, resolve_signing_key
+from devops_ai.core.config import Settings
+from devops_ai.observability.docker_monitor import DockerMonitor
+from devops_ai.observability.k8s_monitor import K8sMonitor
+from devops_ai.observability.provider_monitor import ProviderMonitor
+
+
+@dataclass
+class APIContainer:
+    """Single-process API runtime state bound into FastAPI app.state."""
+
+    settings: Settings
+    signing_key: bytes
+    db: DashboardDB
+    users: UserRepository
+    sessions: SessionRepository
+    audit_logs: AuditLogRepository
+    jobs_repo: JobRepository
+    job_manager: JobManager
+    rate_limiter: LoginRateLimiter
+    docker_monitor: DockerMonitor
+    k8s_monitor: K8sMonitor
+    provider_monitor: ProviderMonitor
+
+    @classmethod
+    def build(cls, settings: Settings) -> "APIContainer":
+        signing_key = resolve_signing_key(settings)
+        db = DashboardDB(settings.dashboard_db_path)
+        db.initialize()
+
+        users = UserRepository(db)
+        sessions = SessionRepository(db)
+        audit_logs = AuditLogRepository(db)
+        jobs_repo = JobRepository(db)
+
+        users.bootstrap_initial_admin(
+            username=settings.devops_ai_admin_username,
+            password=(
+                settings.devops_ai_admin_password.get_secret_value()
+                if settings.devops_ai_admin_password is not None
+                else None
+            ),
+        )
+
+        job_manager = JobManager(
+            db=db,
+            max_workers=settings.dashboard_max_concurrent_jobs,
+            max_queued=settings.dashboard_max_queued_jobs,
+            default_execution_timeout_seconds=settings.dashboard_job_execution_timeout_seconds,
+            default_queue_timeout_seconds=settings.dashboard_job_queue_timeout_seconds,
+        )
+        job_manager.recover_stale_on_startup()
+
+        rate_limiter = LoginRateLimiter(
+            max_attempts=settings.dashboard_login_rate_limit_attempts,
+            window_seconds=settings.dashboard_login_rate_limit_window_seconds,
+        )
+
+        return cls(
+            settings=settings,
+            signing_key=signing_key,
+            db=db,
+            users=users,
+            sessions=sessions,
+            audit_logs=audit_logs,
+            jobs_repo=jobs_repo,
+            job_manager=job_manager,
+            rate_limiter=rate_limiter,
+            docker_monitor=DockerMonitor(),
+            k8s_monitor=K8sMonitor(),
+            provider_monitor=ProviderMonitor(),
+        )
+
+    def close(self) -> None:
+        self.job_manager.shutdown(wait=True)
+        self.k8s_monitor.close()
+        self.provider_monitor.close()

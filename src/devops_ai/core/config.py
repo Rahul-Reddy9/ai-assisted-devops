@@ -403,6 +403,96 @@ class Settings(BaseSettings):
         description="Minimum potential monthly savings threshold to generate advisory recommendations",
     )
 
+    # Dashboard Web API Configuration (Phase 9 Stage 9.3)
+    api_host: str = Field(
+        default="127.0.0.1",
+        description="FastAPI dashboard API bind address (restricted to loopback by default)",
+    )
+    api_port: int = Field(
+        default=8000,
+        ge=1024,
+        le=65535,
+        description="FastAPI dashboard API bind port",
+    )
+    api_cors_origins: List[str] = Field(
+        default_factory=lambda: ["http://127.0.0.1:3001", "http://localhost:3001"],
+        description="Trusted browser origins for CORS and CSRF origin checks",
+    )
+    dashboard_db_path: str = Field(
+        default=".devops_ai/dashboard.db",
+        description="Local SQLite file path for dashboard users, sessions, jobs, and audit logs",
+    )
+    dashboard_session_secret: Optional[SecretStr] = Field(
+        default=None,
+        description="HMAC signing key for dashboard sessions (>= 32 chars required in production)",
+    )
+    dashboard_session_ttl_seconds: int = Field(
+        default=28800,
+        ge=300,
+        le=604800,
+        description="Dashboard session lifetime in seconds",
+    )
+    dashboard_cookie_secure: Optional[bool] = Field(
+        default=None,
+        description="Explicit Secure flag override for session cookie (defaults to True in production)",
+    )
+    dashboard_login_rate_limit_attempts: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Maximum failed login attempts permitted per sliding window",
+    )
+    dashboard_login_rate_limit_window_seconds: float = Field(
+        default=60.0,
+        ge=5.0,
+        le=3600.0,
+        description="Sliding rate-limit window in seconds for failed login attempts",
+    )
+    dashboard_max_concurrent_jobs: int = Field(
+        default=2,
+        ge=1,
+        le=8,
+        description="Maximum concurrent background jobs in single-process API worker pool",
+    )
+    dashboard_max_queued_jobs: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        description="Maximum combined active and queued background jobs before rejecting with 429",
+    )
+    dashboard_job_execution_timeout_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=600.0,
+        description="Default execution timeout in seconds measured from job start",
+    )
+    dashboard_job_queue_timeout_seconds: float = Field(
+        default=120.0,
+        ge=1.0,
+        le=3600.0,
+        description="Maximum wait time in seconds a queued job may remain before expiring",
+    )
+    devops_ai_admin_username: Optional[str] = Field(
+        default=None,
+        description="Optional bootstrap administrator username (only used when no admin exists)",
+    )
+    devops_ai_admin_password: Optional[SecretStr] = Field(
+        default=None,
+        description="Optional bootstrap administrator password (only used when no admin exists)",
+    )
+    github_token: Optional[SecretStr] = Field(
+        default=None,
+        description="Optional read-only GitHub token for CI/CD visibility",
+    )
+    github_repository: Optional[str] = Field(
+        default="Rahul-Reddy9/ai-assisted-devops",
+        description="Optional GitHub repository slug (owner/repo) for CI/CD visibility",
+    )
+    prometheus_url: Optional[str] = Field(
+        default=None,
+        description="Optional Prometheus HTTP base URL for historical telemetry queries",
+    )
+
     @field_validator("rag_embedding_provider")
     @classmethod
     def validate_embedding_provider(cls, v: str) -> str:
@@ -430,11 +520,42 @@ class Settings(BaseSettings):
     def validate_ollama_host(cls, v: str) -> str:
         return validate_http_url(v, label="Ollama host")
 
+    @field_validator("prometheus_url")
+    @classmethod
+    def validate_prometheus_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        return validate_http_url(v, label="Prometheus URL")
+
+    @field_validator("api_cors_origins")
+    @classmethod
+    def validate_api_cors_origins(cls, origins: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        for origin in origins:
+            if origin and origin.strip():
+                cleaned.append(validate_http_url(origin, label="CORS origin"))
+        return cleaned
+
+    @field_validator("github_repository")
+    @classmethod
+    def validate_github_repository(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        slug = v.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
+            raise ValueError(f"github_repository must be formatted as 'owner/repo', got: {slug!r}")
+        return slug
+
 
 @lru_cache()
 def get_settings() -> Settings:
     """Retrieve cached global settings instance."""
     return Settings()
+
+
+def clear_settings_cache() -> None:
+    """Reset cached global Settings instance cleanly."""
+    get_settings.cache_clear()
 
 
 def configure_prometheus_multiproc_env() -> Optional[str]:

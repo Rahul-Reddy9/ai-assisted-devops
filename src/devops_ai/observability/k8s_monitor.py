@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import datetime
 import os
 from pathlib import Path
+import threading
 from typing import List, Optional
 
 from devops_ai.core.logging import _scrub_secrets, get_logger
@@ -50,12 +51,14 @@ class K8sMonitor:
         self.context = context
         self._config_loaded = False
         self._api_client = None
+        self._lock = threading.RLock()
 
     def close(self) -> None:
         """Close any cached Kubernetes ApiClient HTTP pools and threads."""
-        client_obj = self._api_client
-        self._api_client = None
-        self._config_loaded = False
+        with self._lock:
+            client_obj = self._api_client
+            self._api_client = None
+            self._config_loaded = False
         if client_obj is not None:
             close_fn = getattr(client_obj, "close", None)
             if callable(close_fn):
@@ -80,44 +83,47 @@ class K8sMonitor:
 
     def _load_client(self) -> bool:
         """Attempt to configure Kubernetes client safely."""
-        if self._config_loaded:
-            return True
+        with self._lock:
+            if self._config_loaded:
+                return True
 
-        if not self._has_candidate_config():
-            return False
-
-        try:
-            from kubernetes import client, config  # type: ignore[import-untyped]
+            if not self._has_candidate_config():
+                return False
 
             try:
-                config.load_incluster_config()
+                from kubernetes import client, config  # type: ignore[import-untyped]
+
+                try:
+                    config.load_incluster_config()
+                    self._config_loaded = True
+                    self._api_client = client.ApiClient()
+                    return True
+                except config.ConfigException:
+                    pass
+
+                config.load_kube_config(
+                    config_file=self.kubeconfig_path,
+                    context=self.context,
+                )
                 self._config_loaded = True
                 self._api_client = client.ApiClient()
                 return True
-            except config.ConfigException:
-                pass
-
-            config.load_kube_config(
-                config_file=self.kubeconfig_path,
-                context=self.context,
-            )
-            self._config_loaded = True
-            self._api_client = client.ApiClient()
-            return True
-        except Exception as exc:
-            logger.debug(f"Could not load Kubernetes configuration: {exc}")
-            return False
+            except Exception as exc:
+                logger.debug(f"Could not load Kubernetes configuration: {exc}")
+                return False
 
     def check_availability(self, timeout: float = 3.0) -> bool:
         """Probe Kubernetes cluster API server connectivity."""
-        if not self._load_client():
-            record_k8s_status(False)
-            return False
+        with self._lock:
+            if not self._load_client():
+                record_k8s_status(False)
+                return False
+            api_client = self._api_client
 
         try:
             from kubernetes import client  # type: ignore[import-untyped]
 
-            core_api = client.CoreV1Api(api_client=self._api_client)
+            core_api = client.CoreV1Api(api_client=api_client)
             # Query namespace list or version with strict timeout
             core_api.get_api_resources(_request_timeout=timeout)
             record_k8s_status(True)
@@ -133,22 +139,24 @@ class K8sMonitor:
         timeout: float = 5.0,
     ) -> K8sClusterStatus:
         """Safely list Deployments, Pods, and Services without mutating state."""
-        if not self._load_client():
-            record_k8s_status(False)
-            return K8sClusterStatus(
-                is_available=False,
-                error="Kubernetes configuration not found or invalid.",
-            )
+        with self._lock:
+            if not self._load_client():
+                record_k8s_status(False)
+                return K8sClusterStatus(
+                    is_available=False,
+                    error="Kubernetes configuration not found or invalid.",
+                )
+            api_client = self._api_client
 
         try:
             from kubernetes import client  # type: ignore[import-untyped]
 
             cluster_host = None
-            if self._api_client and hasattr(self._api_client, "configuration"):
-                cluster_host = getattr(self._api_client.configuration, "host", None)
+            if api_client and hasattr(api_client, "configuration"):
+                cluster_host = getattr(api_client.configuration, "host", None)
 
-            apps_api = client.AppsV1Api(api_client=self._api_client)
-            core_api = client.CoreV1Api(api_client=self._api_client)
+            apps_api = client.AppsV1Api(api_client=api_client)
+            core_api = client.CoreV1Api(api_client=api_client)
 
             workloads: List[K8sWorkloadInfo] = []
             query_errors: List[str] = []

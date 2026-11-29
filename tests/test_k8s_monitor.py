@@ -133,3 +133,56 @@ def test_k8s_get_status_scrubs_secrets_on_exception():
         assert status.is_available is False
         assert secret not in (status.error or "")
         assert "[REDACTED_API_KEY]" in (status.error or "")
+
+
+def test_k8s_monitor_concurrent_get_status_and_close_thread_safe():
+    import threading
+
+    monitor = K8sMonitor()
+    mock_api_client = MagicMock()
+    errors = []
+
+    def fake_load():
+        monitor._api_client = mock_api_client
+        monitor._config_loaded = True
+        return True
+
+    with (
+        patch.object(monitor, "_load_client", side_effect=fake_load),
+        patch(
+            "kubernetes.client.AppsV1Api.list_deployment_for_all_namespaces",
+            return_value=MagicMock(items=[]),
+        ),
+        patch(
+            "kubernetes.client.CoreV1Api.list_pod_for_all_namespaces",
+            return_value=MagicMock(items=[]),
+        ),
+        patch(
+            "kubernetes.client.CoreV1Api.list_service_for_all_namespaces",
+            return_value=MagicMock(items=[]),
+        ),
+    ):
+
+        def reader():
+            try:
+                for _ in range(5):
+                    res = monitor.get_status()
+                    assert res.is_available is True
+            except Exception as exc:
+                errors.append(exc)
+
+        def closer():
+            try:
+                for _ in range(5):
+                    monitor.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)] + [
+            threading.Thread(target=closer)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert errors == []

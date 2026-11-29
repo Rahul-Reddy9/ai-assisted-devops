@@ -6,8 +6,10 @@ from dataclasses import asdict
 import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Dict, Optional
 
@@ -104,6 +106,7 @@ rag_app = typer.Typer(
 finops_app = typer.Typer(
     name="finops", help="Cloud and FinOps cost analysis, optimization, and forecasting."
 )
+api_app = typer.Typer(name="api", help="Manage dashboard API server, local accounts, and sessions.")
 
 app.add_typer(generate_app)
 app.add_typer(provider_app)
@@ -113,6 +116,7 @@ app.add_typer(monitor_app)
 app.add_typer(incident_app)
 app.add_typer(rag_app)
 app.add_typer(finops_app)
+app.add_typer(api_app)
 
 console = Console()
 
@@ -3131,6 +3135,228 @@ def advise_finops_strategy(
         console.print(rec_table)
 
     console.print(f"\n[dim yellow]Advisory Disclaimer: {report.disclaimer}[/dim yellow]")
+
+
+def _read_cli_password(password_stdin: bool, prompt_label: str = "Password") -> str:
+    if password_stdin:
+        return sys.stdin.read().rstrip("\r\n")
+    return typer.prompt(prompt_label, hide_input=True, confirmation_prompt=True)
+
+
+@api_app.command("serve")
+def serve_api(
+    host: Optional[str] = typer.Option(
+        None, "--host", "-h", help="Bind host for dashboard FastAPI server (default: 127.0.0.1)."
+    ),
+    port: Optional[int] = typer.Option(
+        None, "--port", "-p", help="Bind port for dashboard FastAPI server (default: 8000)."
+    ),
+):
+    """Start the FastAPI dashboard backend server in single-worker mode (workers=1)."""
+    raw_concurrency = os.environ.get("WEB_CONCURRENCY")
+    if raw_concurrency is not None and raw_concurrency.strip():
+        try:
+            concurrency_val = int(raw_concurrency.strip())
+        except ValueError:
+            concurrency_val = -1
+        if concurrency_val != 1:
+            console.print(
+                Panel(
+                    "[bold red]WEB_CONCURRENCY > 1 is not supported.[/bold red]\n"
+                    "The DevOps AI dashboard API enforces single-process execution (workers=1) "
+                    "for SQLite write coordination, in-memory login rate limiting, and JobManager state.",
+                    title="Configuration Error",
+                )
+            )
+            raise typer.Exit(code=2)
+
+    try:
+        import uvicorn
+        from devops_ai.api.app import create_app
+    except ImportError:
+        install_hint = escape("pip install 'devops-ai[api]'")
+        console.print(
+            Panel(
+                "[bold red]Optional API dependencies are not installed.[/bold red]\n"
+                f"Install them with: [cyan]{install_hint}[/cyan]",
+                title="Missing Optional Dependencies",
+            )
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        settings = get_settings()
+        bind_host = host or settings.api_host
+        bind_port = port or settings.api_port
+        if bind_port <= 0 or bind_port > 65535:
+            console.print(
+                Panel(
+                    f"[bold red]Invalid port: {bind_port}. Must be between 1 and 65535.[/bold red]",
+                    title="Input Error",
+                )
+            )
+            raise typer.Exit(code=2)
+
+        api_instance = create_app(settings=settings)
+        console.print(
+            Panel(
+                f"[bold green]Starting DevOps AI Dashboard API (workers=1):[/bold green]\n"
+                f"  - Base URL: http://{escape(bind_host)}:{bind_port}/api/v1/health\n"
+                f"Press [bold cyan]Ctrl+C[/bold cyan] to stop.",
+                title="Dashboard API Server",
+            )
+        )
+        uvicorn.run(
+            api_instance,
+            host=bind_host,
+            port=bind_port,
+            workers=1,
+            log_config=None,
+        )
+    except typer.Exit:
+        raise
+    except DevOpsAIError as exc:
+        safe_msg = escape(_sanitize_cli_text(exc.message))
+        console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="API Configuration Error"))
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        safe_msg = escape(_sanitize_cli_text(str(exc)))
+        console.print(
+            Panel(f"[bold red]API server failed: {safe_msg}[/bold red]", title="API Error")
+        )
+        raise typer.Exit(code=1)
+
+
+@api_app.command("create-user")
+def api_create_user(
+    username: str = typer.Option(..., "--username", "-u", help="Username (3-64 safe characters)."),
+    role: str = typer.Option("viewer", "--role", "-r", help="RBAC role: admin, operator, viewer."),
+    password_stdin: bool = typer.Option(
+        False, "--password-stdin", help="Read password non-interactively from stdin."
+    ),
+):
+    """Create a local dashboard user without modifying existing users."""
+    from devops_ai.api.db import DashboardDB, UserRepository
+    from devops_ai.api.security import validate_role, validate_username
+
+    try:
+        validate_username(username)
+        validate_role(role)
+        password = _read_cli_password(password_stdin, prompt_label="Password (min 12 chars)")
+        settings = get_settings()
+        db = DashboardDB(settings.dashboard_db_path)
+        db.initialize()
+        created = UserRepository(db).create_user(username=username, password=password, role=role)
+        console.print(
+            Panel(
+                f"[bold green]Created dashboard user:[/bold green] {escape(created['username'])}\n"
+                f"Role: [cyan]{escape(created['role'])}[/cyan] | ID: {escape(created['id'])}",
+                title="User Created",
+            )
+        )
+    except ConcurrencyConflictError:
+        console.print(
+            Panel(
+                f"[bold red]User '{escape(username)}' already exists.[/bold red]",
+                title="Conflict",
+            )
+        )
+        raise typer.Exit(code=1)
+    except (ValueError, DevOpsAIError) as exc:
+        safe_msg = escape(_sanitize_cli_text(str(exc)))
+        console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="Validation Error"))
+        raise typer.Exit(code=2)
+
+
+@api_app.command("list-users")
+def api_list_users():
+    """List configured dashboard accounts without sensitive hashes."""
+    from devops_ai.api.db import DashboardDB, UserRepository
+
+    settings = get_settings()
+    db = DashboardDB(settings.dashboard_db_path)
+    db.initialize()
+    users = UserRepository(db).list_users()
+
+    table = Table(title="Dashboard Users", show_header=True)
+    table.add_column("Username", style="cyan")
+    table.add_column("Role", style="bold")
+    table.add_column("Active")
+    table.add_column("Token Version", justify="right")
+    table.add_column("Created")
+    table.add_column("Last Login")
+
+    for u in users:
+        table.add_row(
+            escape(str(u["username"])),
+            escape(str(u["role"])),
+            "yes" if u["is_active"] else "no",
+            str(u["token_version"]),
+            escape(str(u["created_at"] or "")),
+            escape(str(u["last_login_at"] or "-")),
+        )
+    console.print(table)
+
+
+@api_app.command("set-password")
+def api_set_password(
+    username: str = typer.Option(..., "--username", "-u", help="Existing dashboard username."),
+    password_stdin: bool = typer.Option(
+        False, "--password-stdin", help="Read new password non-interactively from stdin."
+    ),
+):
+    """Rotate a user password, increment token_version, and revoke active sessions."""
+    from devops_ai.api.db import DashboardDB, UserRepository
+
+    try:
+        new_password = _read_cli_password(
+            password_stdin, prompt_label="New Password (min 12 chars)"
+        )
+        settings = get_settings()
+        db = DashboardDB(settings.dashboard_db_path)
+        db.initialize()
+        updated = UserRepository(db).set_password(username=username, new_password=new_password)
+        if not updated:
+            console.print(
+                Panel(f"[bold red]User '{escape(username)}' not found.[/bold red]", title="Error")
+            )
+            raise typer.Exit(code=1)
+        console.print(
+            Panel(
+                f"[bold green]Updated password for '{escape(username)}'.[/bold green]\n"
+                "User token version incremented and all prior sessions revoked.",
+                title="Password Updated",
+            )
+        )
+    except ValueError as exc:
+        console.print(Panel(f"[bold red]{escape(str(exc))}[/bold red]", title="Validation Error"))
+        raise typer.Exit(code=2)
+
+
+@api_app.command("revoke-sessions")
+def api_revoke_sessions(
+    username: Optional[str] = typer.Option(
+        None, "--username", "-u", help="Revoke sessions only for this user (default: all users)."
+    ),
+):
+    """Revoke active dashboard sessions in SQLite."""
+    from devops_ai.api.db import DashboardDB, SessionRepository
+
+    try:
+        settings = get_settings()
+        db = DashboardDB(settings.dashboard_db_path)
+        db.initialize()
+        count = SessionRepository(db).revoke_all_sessions(username=username)
+        scope = f"user '{escape(username)}'" if username else "all users"
+        console.print(
+            Panel(
+                f"[bold green]Revoked {count} active session(s) for {scope}.[/bold green]",
+                title="Sessions Revoked",
+            )
+        )
+    except ValueError as exc:
+        console.print(Panel(f"[bold red]{escape(str(exc))}[/bold red]", title="Validation Error"))
+        raise typer.Exit(code=2)
 
 
 def main():

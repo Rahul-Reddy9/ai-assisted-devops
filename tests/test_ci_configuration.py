@@ -68,8 +68,8 @@ def test_test_job_matrix_coverage(ci_workflow: dict):
     steps = test_job.get("steps", [])
     step_commands = [s.get("run", "") for s in steps if "run" in s]
     assert any("pytest" in cmd for cmd in step_commands), "Test job must execute pytest"
-    assert any('pip install -e ".[dev,full]"' in cmd for cmd in step_commands), (
-        "Test job must install both dev and full optional dependencies"
+    assert any('pip install -e ".[dev,full,api]"' in cmd for cmd in step_commands), (
+        "Test job must install dev, full, and api optional dependencies"
     )
 
     # Verify NO_COLOR terminal environment for ANSI-resilient testing

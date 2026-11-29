@@ -200,3 +200,61 @@ def test_cli_unexpected_exception_sanitization():
         assert "AIzaSyFakeKey" not in result.stdout
         assert "[REDACTED_API_KEY]" in result.stdout
         assert "Traceback" not in result.stdout
+
+
+def test_cli_api_user_management_commands_without_fastapi(tmp_path, monkeypatch):
+    import sys
+
+    db_path = tmp_path / "cli_users.db"
+    monkeypatch.setenv("DASHBOARD_DB_PATH", str(db_path))
+    from devops_ai.core.config import clear_settings_cache
+
+    clear_settings_cache()
+    try:
+        with patch.dict(sys.modules, {"fastapi": None, "uvicorn": None}):
+            create_res = runner.invoke(
+                app,
+                [
+                    "api",
+                    "create-user",
+                    "--username",
+                    "alice",
+                    "--role",
+                    "admin",
+                    "--password-stdin",
+                ],
+                input="SuperSecretPass123\n",
+            )
+            assert create_res.exit_code == 0
+            assert "alice" in create_res.stdout
+
+            dup_res = runner.invoke(
+                app,
+                [
+                    "api",
+                    "create-user",
+                    "--username",
+                    "alice",
+                    "--role",
+                    "admin",
+                    "--password-stdin",
+                ],
+                input="SuperSecretPass123\n",
+            )
+            assert dup_res.exit_code == 1
+
+            list_res = runner.invoke(app, ["api", "list-users"])
+            assert list_res.exit_code == 0
+            assert "alice" in list_res.stdout
+
+            pw_res = runner.invoke(
+                app,
+                ["api", "set-password", "--username", "alice", "--password-stdin"],
+                input="UpdatedSecretPass456\n",
+            )
+            assert pw_res.exit_code == 0
+
+            revoke_res = runner.invoke(app, ["api", "revoke-sessions", "--username", "alice"])
+            assert revoke_res.exit_code == 0
+    finally:
+        clear_settings_cache()
