@@ -1,0 +1,69 @@
+# Scoped NetworkPolicy for the devops-ai metrics and health endpoint Pod.
+# Applies default ingress/egress isolation when the cluster CNI enforces networking.k8s.io/v1
+# (for example Calico or Cilium; default kind kindnet does not enforce NetworkPolicies).
+# NOTE: Live CNI enforcement is cluster-dependent and has not been live-tested in offline validation.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: devops-ai-network-policy
+  namespace: devops-ai
+  labels:
+    app.kubernetes.io/name: devops-ai
+    app.kubernetes.io/component: metrics-server
+    app.kubernetes.io/part-of: devops-ai
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: devops-ai
+      app.kubernetes.io/component: metrics-server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow Prometheus scraping (/metrics) only on TCP port 9090 from intended collectors.
+    - from:
+        # 1. Optional standalone Prometheus Pod deployed in the devops-ai namespace.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+        # 2. External cluster Prometheus stacks running in the standard "monitoring" namespace.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    # 1. Cluster DNS resolution (UDP and TCP port 53) in kube-system without assuming DNS pod labels.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 2. Outbound HTTPS (TCP 443) for Gemini API connectivity, blocking cloud metadata IP.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # 3. Ollama connectivity (TCP 11434), preserving Docker Desktop host.docker.internal
+    #    and custom/LAN Ollama endpoints while excluding cloud metadata IP.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 11434
+    # NOTE on optional K8sMonitor:
+    # Kubernetes API server egress is NOT enabled by default because automountServiceAccountToken
+    # is false in serviceaccount-rbac.yaml and deployment.yaml. If enabling in-cluster K8sMonitor,
+    # add an explicit egress rule permitting your cluster's Kubernetes API endpoint/port.

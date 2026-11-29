@@ -78,6 +78,16 @@ def test_runbooks_cover_critical_operational_constraints_and_no_secrets():
     assert "port-forward" in k8s_rb
     assert "kubectl" in k8s_rb
     assert "rollout undo" in k8s_rb
+    assert "devops-ai-grafana-secrets" in k8s_rb
+    assert "GRAFANA_ADMIN_USER" in k8s_rb
+    assert "GRAFANA_ADMIN_PASSWORD" in k8s_rb
+    assert "CreateContainerConfigError" in k8s_rb
+    assert "@sha256:" in k8s_rb
+    assert "docker buildx imagetools inspect" in k8s_rb
+    assert "host.docker.internal" in k8s_rb
+    assert "11434" in k8s_rb
+    assert "169.254.169.254/32" in k8s_rb
+    assert "networkpolicy.yaml" in k8s_rb
 
     compose_rb = (RUNBOOKS_DIR / "deployment-docker-compose.md").read_text(encoding="utf-8")
     assert ".env.production.example" in compose_rb

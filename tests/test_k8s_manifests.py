@@ -34,6 +34,7 @@ def test_k8s_directory_structure_and_yaml_parsing():
         K8S_BASE / "pvc.yaml",
         K8S_BASE / "deployment.yaml",
         K8S_BASE / "service.yaml",
+        K8S_BASE / "networkpolicy.yaml",
         K8S_BASE / "monitoring" / "prometheus.yaml",
         K8S_BASE / "monitoring" / "grafana.yaml",
         K8S_LOCAL / "kustomization.yaml",
@@ -57,6 +58,7 @@ def test_kustomization_resources_and_local_overlay():
         "pvc.yaml",
         "deployment.yaml",
         "service.yaml",
+        "networkpolicy.yaml",
     }
     assert expected_resources.issubset(set(base_k["resources"]))
     assert "secret.example.yaml" not in base_k["resources"]
@@ -209,3 +211,74 @@ def test_kubectl_kustomize_renders_base_and_local_overlay():
     container = local_dep["spec"]["template"]["spec"]["containers"][0]
     assert container["image"] == "devops-ai:local"
     assert container["imagePullPolicy"] == "IfNotPresent"
+    assert any(d.get("kind") == "NetworkPolicy" for d in base_docs)
+    assert any(d.get("kind") == "NetworkPolicy" for d in local_docs)
+
+
+def test_network_policy_and_mandatory_grafana_secret():
+    """Verify scoped NetworkPolicy selectors/rules and mandatory Grafana Secret requirements."""
+    np_doc = _load_yaml_docs(K8S_BASE / "networkpolicy.yaml")[0]
+    assert np_doc["apiVersion"] == "networking.k8s.io/v1"
+    assert np_doc["kind"] == "NetworkPolicy"
+    assert np_doc["metadata"]["namespace"] == "devops-ai"
+
+    spec = np_doc["spec"]
+    assert spec["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "devops-ai",
+        "app.kubernetes.io/component": "metrics-server",
+    }
+    assert set(spec["policyTypes"]) == {"Ingress", "Egress"}
+
+    # Ingress allows TCP 9090 only from same-namespace prometheus and monitoring namespace
+    assert len(spec["ingress"]) == 1
+    ing = spec["ingress"][0]
+    assert ing["ports"] == [{"protocol": "TCP", "port": 9090}]
+    ing_from = ing["from"]
+    assert {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "prometheus"}}} in ing_from
+    assert {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}
+    } in ing_from
+    assert {} not in ing_from
+
+    # Egress allows kube-system DNS (UDP/TCP 53), HTTPS 443, and Ollama 11434 excluding metadata IP
+    egress_rules = spec["egress"]
+    dns_rule = next(
+        (
+            r
+            for r in egress_rules
+            if any(
+                t.get("namespaceSelector", {})
+                .get("matchLabels", {})
+                .get("kubernetes.io/metadata.name")
+                == "kube-system"
+                for t in r.get("to", [])
+            )
+        ),
+        None,
+    )
+    assert dns_rule is not None
+    assert {"protocol": "UDP", "port": 53} in dns_rule["ports"]
+    assert {"protocol": "TCP", "port": 53} in dns_rule["ports"]
+
+    for expected_port in (443, 11434):
+        port_rule = next(
+            (
+                r
+                for r in egress_rules
+                if {"protocol": "TCP", "port": expected_port} in r.get("ports", [])
+            ),
+            None,
+        )
+        assert port_rule is not None, f"Missing egress rule for TCP {expected_port}"
+        ip_blocks = [t["ipBlock"] for t in port_rule["to"] if "ipBlock" in t]
+        assert ip_blocks, f"Expected ipBlock for TCP {expected_port}"
+        assert "169.254.169.254/32" in ip_blocks[0].get("except", [])
+
+    # Mandatory Grafana admin Secret must NOT set optional: true
+    graf_docs = _load_yaml_docs(K8S_BASE / "monitoring" / "grafana.yaml")
+    graf_dep = next(d for d in graf_docs if d["kind"] == "Deployment")
+    graf_env = {e["name"]: e for e in graf_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+    for var_name in ("GF_SECURITY_ADMIN_USER", "GF_SECURITY_ADMIN_PASSWORD"):
+        ref = graf_env[var_name]["valueFrom"]["secretKeyRef"]
+        assert ref["name"] == "devops-ai-grafana-secrets"
+        assert ref.get("optional") is not True

@@ -1,5 +1,7 @@
 # Optional internal-only Grafana manifest for Kubernetes validation.
-# Requires creating devops-ai-grafana-secrets before applying:
+# REQUIRES mandatory Secret "devops-ai-grafana-secrets" (keys: GRAFANA_ADMIN_USER,
+# GRAFANA_ADMIN_PASSWORD) BEFORE applying; if absent, Kubernetes keeps the Pod in
+# CreateContainerConfigError so Grafana never starts with empty/default credentials:
 #   kubectl create secret generic devops-ai-grafana-secrets \
 #     --namespace devops-ai \
 #     --from-literal=GRAFANA_ADMIN_USER="admin" \
@@ -94,6 +96,7 @@ spec:
               containerPort: 3000
               protocol: TCP
           env:
+            # Mandatory credentials from Secret devops-ai-grafana-secrets (intentionally not optional).
             - name: GF_SECURITY_ADMIN_USER
               valueFrom:
                 secretKeyRef:
