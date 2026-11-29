@@ -1,0 +1,132 @@
+# Optional internal-only Prometheus manifest for Kubernetes clusters without an existing Prometheus stack.
+# Apply explicitly via: kubectl apply -f k8s/base/monitoring/prometheus.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: devops-ai-prometheus-config
+  namespace: devops-ai
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: devops-ai
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      scrape_timeout: 10s
+
+    scrape_configs:
+      - job_name: "devops-ai"
+        metrics_path: "/metrics"
+        scrape_interval: 5s
+        static_configs:
+          - targets: ["devops-ai.devops-ai.svc.cluster.local:9090"]
+            labels:
+              app: "devops-ai"
+              environment: "kubernetes"
+
+      - job_name: "prometheus"
+        metrics_path: "/metrics"
+        scrape_interval: 15s
+        static_configs:
+          - targets: ["localhost:9090"]
+            labels:
+              app: "prometheus"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devops-ai-prometheus
+  namespace: devops-ai
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: devops-ai
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+        app.kubernetes.io/part-of: devops-ai
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.54.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus"
+            - "--storage.tsdb.retention.time=15d"
+          ports:
+            - name: http
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: storage
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: devops-ai-prometheus-config
+        - name: storage
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: devops-ai
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: devops-ai
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+      protocol: TCP

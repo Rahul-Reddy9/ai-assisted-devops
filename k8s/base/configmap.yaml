@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: devops-ai-config
+  namespace: devops-ai
+  labels:
+    app.kubernetes.io/name: devops-ai
+    app.kubernetes.io/part-of: devops-ai
+data:
+  APP_ENV: "production"
+  LOG_FORMAT: "json"
+  LOG_LEVEL: "INFO"
+  METRICS_HOST: "0.0.0.0"
+  METRICS_PORT: "9090"
+  HEALTH_CHECK_TIMEOUT_SECONDS: "5.0"
+  PROMETHEUS_MULTIPROC_DIR: "/app/data/metrics_spool"
+  METRICS_MULTIPROC_DIR: "/app/data/metrics_spool"
+  METRICS_PROBE_INTERVAL_SECONDS: "30.0"
+  DEFAULT_LLM_PROVIDER: "ollama"
+  ENABLE_LLM_FALLBACK: "false"
+  LLM_TIMEOUT_SECONDS: "60.0"
+  # Override with in-cluster Ollama Service DNS when deploying Ollama inside Kubernetes.
+  OLLAMA_HOST: "http://host.docker.internal:11434"
+  OLLAMA_MODEL: "llama3.2:1b"
+  GEMINI_MODEL: "gemini-2.5-flash"
+  INCIDENT_STORAGE_DIR: "/app/.devops_ai/incidents"
+  RAG_VECTOR_STORE_PATH: "/app/data/vector_store"
+  # Ensure user home-directory caches remain inside the writable /tmp emptyDir mount.
+  HOME: "/tmp"

@@ -1106,6 +1106,14 @@ Application data, Prometheus time-series metrics, and Grafana session states are
 docker compose down -v
 ```
 
+### Operational Runbooks & Kubernetes Deployment (Phase 8.4)
+Dedicated day-2 operational runbooks and Kustomize Kubernetes manifests are available under [`docs/runbooks/`](docs/runbooks/README.md) and `k8s/`:
+- [Runbook Index](docs/runbooks/README.md)
+- [Docker Compose Deployment Runbook](docs/runbooks/deployment-docker-compose.md)
+- [Kubernetes Deployment Runbook (Kustomize)](docs/runbooks/deployment-kubernetes.md)
+- [Operations, Spool Compaction, Backup & Recovery Runbook](docs/runbooks/operations-backup-recovery.md)
+- [Troubleshooting & Security Operations Runbook](docs/runbooks/troubleshooting-and-security.md)
+
 ---
 
 ## Continuous Integration & Quality Gates (CI/CD)
