@@ -197,17 +197,24 @@ def test_get_embedding_provider_factory():
     [
         "file:///etc",
         "ftp://bad:21",
+        "javascript:alert(1)",
         "http://",
         "localhost:11434",
+        "http://localhost:0",
         "http://localhost:99999",
+        "http://local host:11434",
+        "http://localhost:11434/\nevil",
         "http://[::1",
         "",
+        "   ",
     ],
 )
 def test_ollama_embedding_provider_rejects_invalid_hosts(bad_host: str):
     """Verify OllamaEmbeddingProvider enforces http(s) URL scheme validation."""
     with pytest.raises(ValueError):
         OllamaEmbeddingProvider(model="nomic-embed-text", host=bad_host)
+    with pytest.raises(ValueError):
+        get_embedding_provider("ollama", model="nomic-embed-text", host=bad_host)
 
 
 def test_ollama_embedding_provider_accepts_valid_hosts():
@@ -220,7 +227,15 @@ def test_ollama_embedding_provider_accepts_valid_hosts():
     )
     assert p_https.host == "https://ollama.example.com:8443"
 
+    p_https_default = OllamaEmbeddingProvider(
+        model="nomic-embed-text", host="https://ollama.example.com/"
+    )
+    assert p_https_default.host == "https://ollama.example.com"
+
     p_docker = OllamaEmbeddingProvider(
         model="nomic-embed-text", host="http://host.docker.internal:11434/"
     )
     assert p_docker.host == "http://host.docker.internal:11434"
+
+    p_ipv6 = OllamaEmbeddingProvider(model="nomic-embed-text", host="http://[::1]:11434/")
+    assert p_ipv6.host == "http://[::1]:11434"

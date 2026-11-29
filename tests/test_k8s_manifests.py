@@ -274,6 +274,16 @@ def test_network_policy_and_mandatory_grafana_secret():
         assert ip_blocks, f"Expected ipBlock for TCP {expected_port}"
         assert "169.254.169.254/32" in ip_blocks[0].get("except", [])
 
+    # Negative regression guards: zero portless egress and zero Kubernetes API-server ports
+    allowed_egress_ports = {53, 443, 11434}
+    for rule in egress_rules:
+        ports = rule.get("ports", [])
+        assert ports, "Every NetworkPolicy egress rule must specify explicit ports"
+        for port_entry in ports:
+            assert port_entry["port"] in allowed_egress_ports, (
+                f"Unexpected egress port allowed: {port_entry}"
+            )
+
     # Mandatory Grafana admin Secret must NOT set optional: true
     graf_docs = _load_yaml_docs(K8S_BASE / "monitoring" / "grafana.yaml")
     graf_dep = next(d for d in graf_docs if d["kind"] == "Deployment")

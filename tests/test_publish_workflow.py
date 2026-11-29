@@ -263,3 +263,77 @@ def test_publish_sbom_provenance_and_trivy_gate(publish_workflow: dict):
     assert str(gate_with.get("exit-code")) == "1"
     assert gate_with.get("severity") == "CRITICAL"
     assert gate_with.get("ignore-unfixed") is False
+
+
+def test_publish_trivy_exclusions_cleanup_and_scan_parity(publish_workflow: dict):
+    """Verify narrow ChromaDB Trivy exclusions, always() cleanup, and scan/publish parity."""
+    steps = publish_workflow["jobs"]["publish"].get("steps", [])
+
+    meta_idx = next(
+        idx for idx, s in enumerate(steps) if "docker/metadata-action" in s.get("uses", "")
+    )
+    scan_build_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if "Build Local Image for Vulnerability Scan" in s.get("name", "")
+    )
+    login_idx = next(
+        idx for idx, s in enumerate(steps) if "docker/login-action" in s.get("uses", "")
+    )
+    gate_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if "Fail on Confirmed CRITICAL Vulnerabilities" in s.get("name", "")
+    )
+    prep_step = next(
+        (s for s in steps if "Prepare Scoped ChromaDB Advisory Exclusions" in s.get("name", "")),
+        None,
+    )
+    cleanup_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if "Clean Up Temporary Trivy Ignore File" in s.get("name", "")
+    )
+
+    assert meta_idx < scan_build_idx, "Metadata labels must be extracted before local scan build"
+    assert gate_idx < cleanup_idx < login_idx, (
+        "Trivy CRITICAL gate and cleanup must execute before GHCR registry login"
+    )
+
+    scan_step = steps[scan_build_idx]
+    scan_run = scan_step.get("run", "")
+    assert "--cache-from type=gha" not in scan_run, (
+        "Raw shell scan build must not assume exported GHA cache runtime credentials"
+    )
+    assert "steps.meta.outputs.labels" in str(scan_step.get("env", {}).get("META_LABELS", ""))
+    assert "-f ./Dockerfile" in scan_run
+
+    cleanup_step = steps[cleanup_idx]
+    assert "always()" in str(cleanup_step.get("if", "")), (
+        "Temporary Trivy ignore file cleanup must run with if: always()"
+    )
+    assert "rm -f .trivyignore.chromadb" in cleanup_step.get("run", "")
+
+    assert prep_step is not None
+    expected_ids = {
+        "PYSEC-2026-311",
+        "CVE-2026-45829",
+        "GHSA-f4j7-r4q5-qw2c",
+        "PYSEC-2026-3813",
+        "CVE-2026-45830",
+        "GHSA-2wm9-hf6c-p5cr",
+        "PYSEC-2026-3814",
+        "CVE-2026-45833",
+        "GHSA-36p7-vc44-83pf",
+        "PYSEC-2026-3815",
+        "CVE-2026-45831",
+        "GHSA-xph7-9rjv-w5fr",
+    }
+    prep_lines = [
+        line.strip()
+        for line in prep_step.get("run", "").splitlines()
+        if line.strip() and not line.strip().startswith(("cat ", "EOF", "#"))
+    ]
+    assert set(prep_lines) == expected_ids, (
+        f"Unexpected Trivy exclusion entries: {set(prep_lines) ^ expected_ids}"
+    )

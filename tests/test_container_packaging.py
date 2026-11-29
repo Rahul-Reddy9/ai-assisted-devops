@@ -65,6 +65,9 @@ def test_dockerfile_multi_stage_structure(dockerfile_content: str):
     assert runtime_stage[1].lower() == "runtime", (
         f"Final stage must be named 'runtime', got: {runtime_stage[1]}"
     )
+    assert builder_stage[0].split("@", 1)[1] == runtime_stage[0].split("@", 1)[1], (
+        "Builder and runtime stages must pin the exact same base image digest"
+    )
 
 
 def test_dockerfile_builder_stage_directives(dockerfile_content: str):

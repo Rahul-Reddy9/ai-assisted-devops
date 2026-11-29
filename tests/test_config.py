@@ -71,9 +71,13 @@ def test_invalid_ollama_host():
     for bad_host in (
         "ftp://invalid-host:11434",
         "file:///etc/passwd",
+        "javascript:alert(1)",
         "http://",
         "localhost:11434",
+        "http://localhost:0",
         "http://localhost:99999",
+        "http://local host:11434",
+        "http://localhost:11434/\nevil",
         "http://[::1",
     ):
         with pytest.raises(ValidationError):
@@ -85,6 +89,10 @@ def test_valid_ollama_host_variants():
     assert s1.ollama_host == "http://host.docker.internal:11434"
     s2 = Settings(ollama_host="https://ollama.example.com:8443/")
     assert s2.ollama_host == "https://ollama.example.com:8443"
+    s3 = Settings(ollama_host="https://ollama.example.com/")
+    assert s3.ollama_host == "https://ollama.example.com"
+    s4 = Settings(ollama_host="http://[::1]:11434/")
+    assert s4.ollama_host == "http://[::1]:11434"
 
 
 def test_invalid_contamination_range():

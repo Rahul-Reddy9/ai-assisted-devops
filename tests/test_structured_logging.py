@@ -116,10 +116,26 @@ def test_redact_url_credentials_strips_userinfo_query_fragment_and_handles_ipv6(
     )
     assert redact_url_credentials("http://user:pw@[::1]:11434/path?x=1#y") == "http://[::1]:11434"
     assert redact_url_credentials("https://[2001:db8::1]/") == "https://[2001:db8::1]"
+    assert redact_url_credentials("https://alice@ollama.internal:11434") == (
+        "https://ollama.internal:11434"
+    )
+    assert (
+        redact_url_credentials("HTTP://User:Secret@HOST.LOCAL:11434") == "http://host.local:11434"
+    )
+    assert redact_url_credentials("http://user%40org:p%3Ass@host:11434") == "http://host:11434"
+    assert (
+        redact_url_credentials("https://user:pw@[2001:db8::1]/path?q=1") == "https://[2001:db8::1]"
+    )
 
 
 def test_redact_url_credentials_handles_malformed_urls_safely():
-    for bad in ("http://user:topsecret@[::1:99999", "not-a-url user:secret@host", "", "   "):
+    for bad in (
+        "http://user:topsecret@[::1:99999",
+        "http://user:secret@host:0",
+        "not-a-url user:secret@host",
+        "",
+        "   ",
+    ):
         result = redact_url_credentials(bad)
         assert result == "[REDACTED_URL]"
         assert "topsecret" not in result
@@ -132,3 +148,8 @@ def test_scrub_secrets_masks_url_userinfo():
     assert "MySecretPass!" not in scrubbed
     assert "[REDACTED_CREDENTIALS]@" in scrubbed
     assert "ollama.internal:11434" in scrubbed
+
+    file_raw = "Rejected ftp://admin:TopSecret@internal-host/file"
+    file_scrubbed = _scrub_secrets(file_raw)
+    assert "TopSecret" not in file_scrubbed
+    assert "[REDACTED_CREDENTIALS]@" in file_scrubbed

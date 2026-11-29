@@ -317,10 +317,14 @@ def test_fallback_error_sanitization_masks_api_keys():
     [
         "file:///etc",
         "ftp://bad:21",
+        "javascript:alert(1)",
         "http://",
         "localhost:11434",
+        "http://localhost:0",
         "http://localhost:99999",
         "http://localhost:notaport",
+        "http://local host:11434",
+        "http://localhost:11434/\nevil",
         "http://[::1",
         "",
         "   ",
@@ -329,6 +333,8 @@ def test_fallback_error_sanitization_masks_api_keys():
 def test_ollama_provider_rejects_invalid_url_schemes_and_malformed_hosts(bad_host: str):
     with pytest.raises(ValueError):
         OllamaProvider(model="llama3.2:1b", host=bad_host)
+    with pytest.raises(ValueError):
+        LLMRouter.get_provider("ollama", model="llama3.2:1b", host=bad_host)
 
 
 def test_ollama_provider_accepts_valid_http_https_and_docker_hosts():
@@ -341,8 +347,14 @@ def test_ollama_provider_accepts_valid_http_https_and_docker_hosts():
     p_https = OllamaProvider(model="llama3.2:1b", host="https://ollama.example.com:8443/")
     assert p_https.host == "https://ollama.example.com:8443"
 
+    p_https_default = OllamaProvider(model="llama3.2:1b", host="https://ollama.example.com/")
+    assert p_https_default.host == "https://ollama.example.com"
 
-def test_ollama_provider_redacts_url_credentials_in_errors():
+    p_ipv6 = OllamaProvider(model="llama3.2:1b", host="http://[::1]:11434/")
+    assert p_ipv6.host == "http://[::1]:11434"
+
+
+def test_ollama_provider_redacts_url_credentials_in_errors(caplog):
     mock_ollama = MagicMock()
     mock_client_instance = MagicMock()
     mock_client_instance.chat.side_effect = Exception(
@@ -361,3 +373,16 @@ def test_ollama_provider_redacts_url_credentials_in_errors():
         assert "topsecret123" not in err_text
         assert "svc:" not in err_text
         assert "http://ollama.internal:11434" in err_text
+
+        with (
+            caplog.at_level("DEBUG", logger="devops_ai.llm.ollama"),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=Exception(
+                    "Timeout probing http://svc:topsecret123@ollama.internal:11434/api/tags"
+                ),
+            ),
+        ):
+            assert provider.check_health(verify_remote=True) is False
+            assert provider.get_installed_models() == []
+        assert "topsecret123" not in caplog.text

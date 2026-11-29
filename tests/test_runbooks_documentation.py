@@ -103,3 +103,47 @@ def test_runbooks_cover_critical_operational_constraints_and_no_secrets():
     for md_file in RUNBOOKS_DIR.glob("*.md"):
         text = md_file.read_text(encoding="utf-8")
         assert not re.search(r"AIza[0-9A-Za-z-_]{20,}", text), f"Real Google key in {md_file}"
+
+
+def test_security_policy_and_readme_security_sync():
+    """Verify SECURITY.md, relative security links, accurate Cosign disclosure, and README sync."""
+    security_path = REPO_ROOT / "SECURITY.md"
+    assert security_path.is_file(), "Root SECURITY.md must exist"
+    sec_text = security_path.read_text(encoding="utf-8")
+    assert sec_text.strip(), "SECURITY.md must not be empty"
+
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    assert "SECURITY.md" in readme_text, "README.md must link to SECURITY.md"
+
+    # Relative markdown links in SECURITY.md and README.md must resolve to existing files/dirs
+    for md_path in (security_path, README_PATH):
+        text = md_path.read_text(encoding="utf-8")
+        assert not re.search(r"AIza[0-9A-Za-z-_]{20,}", text), f"Real Google key in {md_path}"
+        assert "ghp_" not in text and "github_pat_" not in text, f"PAT detected in {md_path}"
+        for target in _extract_non_code_links(text):
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel_path = target.split("#", 1)[0]
+            if not rel_path:
+                continue
+            resolved = (md_path.parent / rel_path).resolve()
+            assert resolved.exists(), (
+                f"Broken relative link '{target}' in {md_path} (resolved: {resolved})"
+            )
+
+    # SECURITY.md must cover reporting URL, attestation verification, honest Cosign status, and CNI note
+    assert "https://github.com/Rahul-Reddy9/ai-assisted-devops/security/advisories/new" in sec_text
+    assert "docker buildx imagetools inspect" in sec_text
+    assert "gh attestation verify" in sec_text
+    assert "actions/attest-build-provenance" in sec_text
+    assert "Not Implemented" in sec_text
+    assert "networkpolicy.yaml" in sec_text
+
+    # README.md must accurately reflect Stage 2-4B CI/publish/security controls
+    assert ".[observability]" in readme_text
+    assert "cancel-in-progress: false" in readme_text
+    assert "id-token: write" in readme_text
+    assert "attestations: write" in readme_text
+    assert "not currently configured" in readme_text
+    assert "_sanitize_cli_text()" in readme_text
+    assert "redact_url_credentials()" in readme_text

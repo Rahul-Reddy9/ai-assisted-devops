@@ -244,6 +244,8 @@ def test_http_server_bounded_concurrency_rejects_with_503_and_recovers():
                 assert resp_extra.getheader("Retry-After") == "1"
                 assert resp_extra.getheader("Connection") == "close"
                 assert resp_extra.getheader("Content-Length") == "0"
+                assert resp_extra.getheader("X-Content-Type-Options") == "nosniff"
+                assert resp_extra.getheader("Cache-Control") == "no-store"
                 assert resp_extra.read() == b""
             finally:
                 conn_extra.close()
@@ -326,5 +328,107 @@ def test_http_server_handles_broken_client_connection_safely():
         # Server must remain healthy and serve subsequent requests cleanly
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3.0) as resp:
             assert resp.status == 200
+    finally:
+        server.stop()
+
+
+def test_http_server_readyz_redacts_credentials_over_wire():
+    mock_settings = SimpleNamespace(
+        default_llm_provider="ollama",
+        ollama_host="http://svc:secretpass@[::1]:11434/api?token=xyz#frag",
+        google_api_key=None,
+    )
+    server = MetricsServer(host="127.0.0.1", port=0, enable_health_poller=False)
+    with patch("devops_ai.observability.health.get_settings", return_value=mock_settings):
+        server.start()
+        port = server.bound_port
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=3.0) as resp:
+                assert resp.status == 200
+                body = resp.read().decode("utf-8")
+                assert "secretpass" not in body
+                assert "svc:" not in body
+                assert "token=xyz" not in body
+                assert "http://[::1]:11434" in body
+        finally:
+            server.stop()
+
+
+def test_http_server_invalid_concurrency_limit_and_post_method():
+    for bad_limit in (0, -1):
+        try:
+            MetricsServer(max_concurrent_requests=bad_limit)
+            assert False, "Expected ValueError for max_concurrent_requests < 1"
+        except ValueError:
+            pass
+        try:
+            _ThreadedHTTPServer(
+                ("127.0.0.1", 0),
+                _ObservabilityHTTPRequestHandler,
+                max_concurrent_requests=bad_limit,
+            )
+            assert False, "Expected ValueError for max_concurrent_requests < 1"
+        except ValueError:
+            pass
+
+    server = MetricsServer(host="127.0.0.1", port=0, enable_health_poller=False)
+    server.start()
+    port = server.bound_port
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        try:
+            conn.request("POST", "/healthz")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 501
+        finally:
+            conn.close()
+    finally:
+        server.stop()
+
+
+def test_http_server_concurrent_burst_conserves_all_permits():
+    server = MetricsServer(
+        host="127.0.0.1",
+        port=0,
+        enable_health_poller=False,
+        max_concurrent_requests=3,
+    )
+    server.start()
+    port = server.bound_port
+    statuses = []
+    status_lock = threading.Lock()
+
+    def hit_healthz():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4.0)
+        try:
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            resp.read()
+            with status_lock:
+                statuses.append(resp.status)
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=hit_healthz) for _ in range(12)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert len(statuses) == 12
+        assert all(code in (200, 503) for code in statuses)
+
+        # All 3 semaphore permits must be free once all burst threads finish
+        assert server._server is not None
+        acquired = 0
+        for _ in range(3):
+            if server._server._request_semaphore.acquire(blocking=False):
+                acquired += 1
+        try:
+            assert acquired == 3
+        finally:
+            for _ in range(acquired):
+                server._server._request_semaphore.release()
     finally:
         server.stop()

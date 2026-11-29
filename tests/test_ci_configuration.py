@@ -153,10 +153,16 @@ def test_security_job_configuration(ci_workflow: dict):
         "Security audit must document narrow upstream ChromaDB exemptions"
     )
     # Verify exemptions are strictly restricted to the verified unpatched upstream ChromaDB IDs
-    assert "PYSEC-2026-311" in audit_cmd
-    assert "PYSEC-2026-3813" in audit_cmd
-    assert "PYSEC-2026-3814" in audit_cmd
-    assert "PYSEC-2026-3815" in audit_cmd
+    expected_ignored = {
+        "PYSEC-2026-311",
+        "PYSEC-2026-3813",
+        "PYSEC-2026-3814",
+        "PYSEC-2026-3815",
+    }
+    found_ignored = set(re.findall(r"--ignore-vuln\s+([A-Z0-9-]+)", audit_cmd))
+    assert found_ignored == expected_ignored, (
+        f"Unexpected pip-audit exemptions: {found_ignored - expected_ignored}"
+    )
 
     # Security install step must include production [observability] extras matching Dockerfile
     assert any(".[observability]" in cmd for cmd in step_commands), (
