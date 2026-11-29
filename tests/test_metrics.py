@@ -2,8 +2,11 @@
 # Licensed under the Apache License, Version 2.0
 """Unit tests for Prometheus metrics collection, registry, and caching."""
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from devops_ai.observability.metrics import (
     _METRICS_CACHE,
+    METRICS_REGISTRY,
     get_prometheus_exposition,
     record_generation_request,
     record_log_anomaly,
@@ -62,10 +65,30 @@ def test_record_log_anomaly():
 
 
 def test_system_metrics_sampling():
-    update_system_metrics()
-    expo = get_prometheus_exposition(force_refresh=True).decode("utf-8")
-    assert "devops_ai_system_cpu_usage_percent" in expo
-    assert "devops_ai_system_memory_usage_bytes" in expo
+    """CPU and memory gauges reflect sampled psutil measurements cleanly."""
+    mock_psutil = SimpleNamespace(
+        cpu_percent=MagicMock(return_value=42.5),
+        virtual_memory=MagicMock(return_value=SimpleNamespace(used=1234567890)),
+    )
+    with patch.dict("sys.modules", {"psutil": mock_psutil}):
+        update_system_metrics()
+        assert METRICS_REGISTRY.get_sample_value("devops_ai_system_cpu_usage_percent") == 42.5
+        assert (
+            METRICS_REGISTRY.get_sample_value("devops_ai_system_memory_usage_bytes") == 1234567890.0
+        )
+        expo = get_prometheus_exposition(force_refresh=True).decode("utf-8")
+        assert mock_psutil.cpu_percent.call_count >= 1
+        mock_psutil.cpu_percent.assert_called_with(interval=None)
+        assert "devops_ai_system_cpu_usage_percent" in expo
+        assert "devops_ai_system_memory_usage_bytes" in expo
+
+
+def test_system_metrics_missing_psutil_safe():
+    """Missing psutil never raises exceptions during system metrics sampling."""
+    with patch.dict("sys.modules", {"psutil": None}):
+        update_system_metrics()
+        expo = get_prometheus_exposition(force_refresh=True).decode("utf-8")
+        assert "devops_ai_system_cpu_usage_percent" in expo
 
 
 def test_metrics_cache_ttl():

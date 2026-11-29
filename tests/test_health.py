@@ -4,6 +4,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 import urllib.request
 from devops_ai.observability.health import evaluate_liveness, evaluate_readiness
@@ -34,6 +35,40 @@ def test_evaluate_readiness_filesystem_failure():
         assert status_code == 503
         assert ready["status"] == "unhealthy"
         assert ready["checks"]["filesystem"]["status"] == "failed"
+
+
+def test_evaluate_readiness_memory_ok_with_psutil():
+    """When psutil reports healthy memory headroom, readiness memory check reports ok."""
+    mock_psutil = SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=512 * 1024 * 1024)
+    )
+    with patch.dict("sys.modules", {"psutil": mock_psutil}):
+        status_code, ready = evaluate_readiness()
+        assert status_code == 200
+        assert ready["checks"]["memory"]["status"] == "ok"
+        assert "512MB memory available." in ready["checks"]["memory"]["message"]
+        assert ready["status"] == "ready"
+
+
+def test_evaluate_readiness_memory_low_headroom_degraded():
+    """Low memory headroom (< 50MB) marks readiness degraded while preserving HTTP 200."""
+    mock_psutil = SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=16 * 1024 * 1024)
+    )
+    with patch.dict("sys.modules", {"psutil": mock_psutil}):
+        status_code, ready = evaluate_readiness()
+        assert status_code == 200
+        assert ready["status"] == "degraded"
+        assert ready["checks"]["memory"]["status"] == "warning"
+
+
+def test_evaluate_readiness_memory_missing_psutil_safe():
+    """Missing psutil degrades only memory check message without breaking /readyz."""
+    with patch.dict("sys.modules", {"psutil": None}):
+        status_code, ready = evaluate_readiness()
+        assert status_code == 200
+        assert ready["checks"]["memory"]["status"] == "warning"
+        assert "Memory check unavailable" in ready["checks"]["memory"]["message"]
 
 
 def test_metrics_http_server_endpoints():

@@ -33,6 +33,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LOG_FORMAT="json" \
     METRICS_HOST="0.0.0.0" \
     METRICS_PORT="9090" \
+    PROMETHEUS_MULTIPROC_DIR="/app/data/metrics_spool" \
     INCIDENT_STORAGE_DIR="/app/.devops_ai/incidents" \
     RAG_VECTOR_STORE_PATH="/app/data/vector_store" \
     PATH="/home/devopsai/.local/bin:${PATH}"
@@ -46,12 +47,13 @@ WORKDIR /app
 # Copy built wheel from the builder stage
 COPY --from=builder /build/dist/*.whl /tmp/
 
-# Install the wheel and its production dependencies; clean up wheel artifact
-RUN pip install --no-cache-dir /tmp/*.whl && \
+# Install the wheel and its observability dependencies; clean up wheel artifact
+RUN ls -1 /tmp/*.whl >/dev/null && \
+    pip install --no-cache-dir "$(ls -1 /tmp/*.whl | head -n 1)[observability]" && \
     rm -rf /tmp/*.whl
 
 # Ensure persistent directories exist and are owned by the non-root user
-RUN mkdir -p /app/data /app/.devops_ai/incidents && \
+RUN mkdir -p /app/data/metrics_spool /app/.devops_ai/incidents && \
     chown -R devopsai:devopsai /app
 
 # Switch to non-root user (UID:GID 10001:10001)

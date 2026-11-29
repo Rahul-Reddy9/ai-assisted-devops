@@ -100,12 +100,19 @@ def test_dockerfile_runtime_stage_security(dockerfile_content: str):
         "Runtime stage must switch to non-root user before execution"
     )
 
-    # Verify wheel copied from builder and installed
+    # Verify wheel copied from builder and installed with observability extra
     assert re.search(r"COPY\s+--from=builder\s+/build/dist/\*\.whl", runtime_body), (
         "Runtime stage must copy wheels from builder stage"
     )
     assert re.search(r"pip\s+install\s+.*?\.whl", runtime_body), (
         "Runtime stage must install the wheel via pip"
+    )
+    assert re.search(r"pip\s+install\s+.*?\[observability\]", runtime_body), (
+        "Runtime stage must install the [observability] extra for psutil/kubernetes support"
+    )
+    assert "[full]" not in runtime_body, "Runtime image must not install unnecessary [full] extra"
+    assert "/app/data/metrics_spool" in runtime_body, (
+        "Runtime stage must create /app/data/metrics_spool for multiprocess telemetry"
     )
 
 
@@ -156,6 +163,7 @@ def test_dockerfile_container_environment_defaults(dockerfile_content: str):
     assert "0.0.0.0" in dockerfile_content
     assert "METRICS_PORT=" in dockerfile_content
     assert "9090" in dockerfile_content
+    assert 'PROMETHEUS_MULTIPROC_DIR="/app/data/metrics_spool"' in dockerfile_content
     assert "EXPOSE 9090" in dockerfile_content
 
 
