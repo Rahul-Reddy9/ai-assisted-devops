@@ -3,13 +3,12 @@
 """Ollama local LLM provider implementation."""
 
 import json
-import re
 from typing import Any, List, Optional
 import urllib.error
 import urllib.request
-from devops_ai.core.config import get_settings
+from devops_ai.core.config import get_settings, validate_http_url
 from devops_ai.core.exceptions import LLMProviderError
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_credentials
 from devops_ai.llm.base import BaseLLMProvider
 
 logger = get_logger("llm.ollama")
@@ -26,7 +25,8 @@ class OllamaProvider(BaseLLMProvider):
     ) -> None:
         settings = get_settings()
         self._model = model or settings.ollama_model
-        self._host = (host or settings.ollama_host).rstrip("/")
+        raw_host = host if host is not None else settings.ollama_host
+        self._host = validate_http_url(raw_host, label="Ollama host")
         self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
 
     @property
@@ -45,18 +45,17 @@ class OllamaProvider(BaseLLMProvider):
         return bool(self._host and self._model)
 
     def _sanitize_message(self, message: str) -> str:
-        """Scrub potential credentials or sensitive tokens from error strings."""
+        """Scrub potential credentials, URL userinfo, or sensitive tokens from error strings."""
+        sanitized = _scrub_secrets(message)
         try:
             settings = get_settings()
-            sanitized = message
             if settings.google_api_key:
                 raw = settings.google_api_key.get_secret_value()
                 if raw and raw in sanitized:
                     sanitized = sanitized.replace(raw, "[REDACTED_API_KEY]")
-            sanitized = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", sanitized)
             return sanitized
         except Exception:
-            return re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", message)
+            return sanitized
 
     def generate(
         self,
@@ -80,7 +79,8 @@ class OllamaProvider(BaseLLMProvider):
 
         try:
             client = ollama.Client(host=self._host, timeout=self._timeout)
-            logger.debug(f"Calling Ollama at {self._host} with model '{self._model}'")
+            safe_host = redact_url_credentials(self._host)
+            logger.debug(f"Calling Ollama at {safe_host} with model '{self._model}'")
             response = client.chat(
                 model=self._model,
                 messages=messages,
@@ -94,9 +94,10 @@ class OllamaProvider(BaseLLMProvider):
             raise
         except Exception as e:
             sanitized_err = self._sanitize_message(str(e))
+            safe_host = redact_url_credentials(self._host)
             logger.error(f"Ollama generation failure: {sanitized_err}")
             raise LLMProviderError(
-                f"Ollama generation failed at '{self._host}' with model '{self._model}': {sanitized_err}",
+                f"Ollama generation failed at '{safe_host}' with model '{self._model}': {sanitized_err}",
                 provider="ollama",
             ) from None
 
@@ -111,7 +112,7 @@ class OllamaProvider(BaseLLMProvider):
                 data = json.loads(resp.read().decode("utf-8"))
                 return [m.get("name", "") for m in data.get("models", []) if isinstance(m, dict)]
         except Exception as e:
-            logger.debug(f"Failed to query Ollama tags: {e}")
+            logger.debug(f"Failed to query Ollama tags: {self._sanitize_message(str(e))}")
             return []
 
     def check_health(self, verify_remote: bool = False) -> bool:

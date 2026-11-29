@@ -4,7 +4,7 @@
 
 import json
 import logging
-from devops_ai.core.logging import JSONLogFormatter, _scrub_secrets
+from devops_ai.core.logging import JSONLogFormatter, _scrub_secrets, redact_url_credentials
 
 
 def test_scrub_secrets_masks_google_api_key():
@@ -102,3 +102,33 @@ def test_json_formatter_handles_exception():
     assert "exception" in data
     assert "AIzaSyFakeKey" not in data["exception"]
     assert "[REDACTED_API_KEY]" in data["exception"]
+
+
+def test_redact_url_credentials_strips_userinfo_query_fragment_and_handles_ipv6():
+    assert (
+        redact_url_credentials("http://admin:supersecret@ollama.internal:11434/api?token=abc#frag")
+        == "http://ollama.internal:11434"
+    )
+    assert redact_url_credentials("http://localhost:11434") == "http://localhost:11434"
+    assert (
+        redact_url_credentials("http://host.docker.internal:11434")
+        == "http://host.docker.internal:11434"
+    )
+    assert redact_url_credentials("http://user:pw@[::1]:11434/path?x=1#y") == "http://[::1]:11434"
+    assert redact_url_credentials("https://[2001:db8::1]/") == "https://[2001:db8::1]"
+
+
+def test_redact_url_credentials_handles_malformed_urls_safely():
+    for bad in ("http://user:topsecret@[::1:99999", "not-a-url user:secret@host", "", "   "):
+        result = redact_url_credentials(bad)
+        assert result == "[REDACTED_URL]"
+        assert "topsecret" not in result
+        assert "secret" not in result
+
+
+def test_scrub_secrets_masks_url_userinfo():
+    raw = "Proxy failed connecting to https://svc:MySecretPass!@ollama.internal:11434/api"
+    scrubbed = _scrub_secrets(raw)
+    assert "MySecretPass!" not in scrubbed
+    assert "[REDACTED_CREDENTIALS]@" in scrubbed
+    assert "ollama.internal:11434" in scrubbed

@@ -8,17 +8,44 @@ import logging
 import re
 import sys
 from typing import Optional
+import urllib.parse
 from rich.console import Console
 from rich.logging import RichHandler
 
 
+def redact_url_credentials(url: str) -> str:
+    """Strip userinfo, query parameters, and fragments while preserving scheme, host, and port."""
+    if not isinstance(url, str) or not url.strip():
+        return "[REDACTED_URL]"
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+        if not scheme or not hostname:
+            return "[REDACTED_URL]"
+        if port is not None and port <= 0:
+            return "[REDACTED_URL]"
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        port_suffix = f":{port}" if port is not None else ""
+        return f"{scheme}://{host_display}{port_suffix}"
+    except ValueError:
+        return "[REDACTED_URL]"
+
+
 def _scrub_secrets(text: str) -> str:
-    """Best-effort redaction of API keys, bearer tokens, passwords, and secrets."""
+    """Best-effort redaction of API keys, bearer tokens, passwords, URL userinfo, and secrets."""
     if not isinstance(text, str):
         return text
     try:
+        # Scrub userinfo credentials embedded in URLs (e.g., http://user:pass@host)
+        scrubbed = re.sub(
+            r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s]+@)",
+            r"\1[REDACTED_CREDENTIALS]@",
+            text,
+        )
         # Scrub Google API key patterns
-        scrubbed = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", text)
+        scrubbed = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", scrubbed)
         # Scrub Bearer authorization tokens
         scrubbed = re.sub(
             r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*",

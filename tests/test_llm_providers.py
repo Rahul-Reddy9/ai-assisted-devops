@@ -310,3 +310,54 @@ def test_fallback_error_sanitization_masks_api_keys():
             LLMRouter.generate_with_fallback("Test", provider_name="gemini", allow_fallback=False)
         assert "AIzaSyFakeKey" not in str(exc_info.value)
         assert "[REDACTED_API_KEY]" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "file:///etc",
+        "ftp://bad:21",
+        "http://",
+        "localhost:11434",
+        "http://localhost:99999",
+        "http://localhost:notaport",
+        "http://[::1",
+        "",
+        "   ",
+    ],
+)
+def test_ollama_provider_rejects_invalid_url_schemes_and_malformed_hosts(bad_host: str):
+    with pytest.raises(ValueError):
+        OllamaProvider(model="llama3.2:1b", host=bad_host)
+
+
+def test_ollama_provider_accepts_valid_http_https_and_docker_hosts():
+    p_local = OllamaProvider(model="llama3.2:1b", host="http://localhost:11434")
+    assert p_local.host == "http://localhost:11434"
+
+    p_docker = OllamaProvider(model="llama3.2:1b", host="http://host.docker.internal:11434/")
+    assert p_docker.host == "http://host.docker.internal:11434"
+
+    p_https = OllamaProvider(model="llama3.2:1b", host="https://ollama.example.com:8443/")
+    assert p_https.host == "https://ollama.example.com:8443"
+
+
+def test_ollama_provider_redacts_url_credentials_in_errors():
+    mock_ollama = MagicMock()
+    mock_client_instance = MagicMock()
+    mock_client_instance.chat.side_effect = Exception(
+        "Failed connecting to http://svc:topsecret123@ollama.internal:11434/api/chat"
+    )
+    mock_ollama.Client.return_value = mock_client_instance
+
+    with patch.dict("sys.modules", {"ollama": mock_ollama}):
+        provider = OllamaProvider(
+            model="llama3.2:1b",
+            host="http://svc:topsecret123@ollama.internal:11434",
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            provider.generate("Test prompt")
+        err_text = str(exc_info.value)
+        assert "topsecret123" not in err_text
+        assert "svc:" not in err_text
+        assert "http://ollama.internal:11434" in err_text

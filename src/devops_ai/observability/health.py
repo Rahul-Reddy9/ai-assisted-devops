@@ -8,7 +8,7 @@ import time
 from typing import Any, Dict, Tuple
 from devops_ai import __version__
 from devops_ai.core.config import get_settings
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_credentials
 
 logger = get_logger("observability.health")
 
@@ -50,7 +50,10 @@ def evaluate_readiness() -> Tuple[int, Dict[str, Any]]:
         checks["filesystem"] = {"status": "ok", "message": "Temporary storage is writable."}
     except Exception as e:
         is_fatal = True
-        checks["filesystem"] = {"status": "failed", "message": f"Storage is not writable: {e}"}
+        checks["filesystem"] = {
+            "status": "failed",
+            "message": f"Storage is not writable: {_scrub_secrets(str(e))}",
+        }
 
     # 2. Host memory headroom
     try:
@@ -70,7 +73,10 @@ def evaluate_readiness() -> Tuple[int, Dict[str, Any]]:
                 "message": f"{mem.available // (1024 * 1024)}MB memory available.",
             }
     except Exception as e:
-        checks["memory"] = {"status": "warning", "message": f"Memory check unavailable: {e}"}
+        checks["memory"] = {
+            "status": "warning",
+            "message": f"Memory check unavailable: {_scrub_secrets(str(e))}",
+        }
 
     # 3. Provider configuration readiness
     try:
@@ -87,13 +93,17 @@ def evaluate_readiness() -> Tuple[int, Dict[str, Any]]:
             else:
                 checks["provider"] = {"status": "ok", "message": "Gemini provider is configured."}
         else:
+            safe_endpoint = redact_url_credentials(settings.ollama_host)
             checks["provider"] = {
                 "status": "ok",
-                "message": f"Default provider '{prov_name}' is configured for endpoint {settings.ollama_host}.",
+                "message": f"Default provider '{prov_name}' is configured for endpoint {safe_endpoint}.",
             }
     except Exception as e:
         is_degraded = True
-        checks["provider"] = {"status": "warning", "message": f"Provider check failed: {e}"}
+        checks["provider"] = {
+            "status": "warning",
+            "message": f"Provider check failed: {_scrub_secrets(str(e))}",
+        }
 
     if is_fatal:
         status_code = 503

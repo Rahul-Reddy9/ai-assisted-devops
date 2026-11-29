@@ -190,3 +190,37 @@ def test_get_embedding_provider_factory():
     with pytest.raises(EmbeddingProviderError) as exc_info:
         get_embedding_provider("unsupported_backend")
     assert "Unsupported embedding provider" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "file:///etc",
+        "ftp://bad:21",
+        "http://",
+        "localhost:11434",
+        "http://localhost:99999",
+        "http://[::1",
+        "",
+    ],
+)
+def test_ollama_embedding_provider_rejects_invalid_hosts(bad_host: str):
+    """Verify OllamaEmbeddingProvider enforces http(s) URL scheme validation."""
+    with pytest.raises(ValueError):
+        OllamaEmbeddingProvider(model="nomic-embed-text", host=bad_host)
+
+
+def test_ollama_embedding_provider_accepts_valid_hosts():
+    """Verify OllamaEmbeddingProvider normalizes valid HTTP/HTTPS and Docker hosts."""
+    p_local = OllamaEmbeddingProvider(model="nomic-embed-text", host="http://localhost:11434")
+    assert p_local.host == "http://localhost:11434"
+
+    p_https = OllamaEmbeddingProvider(
+        model="nomic-embed-text", host="https://ollama.example.com:8443/"
+    )
+    assert p_https.host == "https://ollama.example.com:8443"
+
+    p_docker = OllamaEmbeddingProvider(
+        model="nomic-embed-text", host="http://host.docker.internal:11434/"
+    )
+    assert p_docker.host == "http://host.docker.internal:11434"

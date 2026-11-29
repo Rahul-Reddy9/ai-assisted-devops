@@ -68,8 +68,23 @@ def test_secret_str_masking():
 
 
 def test_invalid_ollama_host():
-    with pytest.raises(ValidationError):
-        Settings(ollama_host="ftp://invalid-host:11434")
+    for bad_host in (
+        "ftp://invalid-host:11434",
+        "file:///etc/passwd",
+        "http://",
+        "localhost:11434",
+        "http://localhost:99999",
+        "http://[::1",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(ollama_host=bad_host)
+
+
+def test_valid_ollama_host_variants():
+    s1 = Settings(ollama_host="http://host.docker.internal:11434/")
+    assert s1.ollama_host == "http://host.docker.internal:11434"
+    s2 = Settings(ollama_host="https://ollama.example.com:8443/")
+    assert s2.ollama_host == "https://ollama.example.com:8443"
 
 
 def test_invalid_contamination_range():

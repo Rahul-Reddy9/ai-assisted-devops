@@ -5,9 +5,38 @@
 from functools import lru_cache
 import os
 from pathlib import Path
+import re
 from typing import List, Literal, Optional
+import urllib.parse
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def validate_http_url(url: str, label: str = "URL") -> str:
+    """Validate an http(s) URL has a valid scheme, non-empty host, and valid port."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{label} must be a non-empty http:// or https:// URL.")
+
+    stripped = url.strip()
+    if re.search(r"\s", stripped):
+        raise ValueError(f"{label} must not contain whitespace: {stripped!r}")
+
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} URL: {exc}") from None
+
+    if scheme not in ("http", "https"):
+        raise ValueError(f"{label} must begin with http:// or https://: {stripped}")
+    if not hostname:
+        raise ValueError(f"{label} must include a valid hostname: {stripped}")
+    if port is not None and port <= 0:
+        raise ValueError(f"{label} port must be between 1 and 65535: {stripped}")
+
+    return stripped.rstrip("/")
 
 
 class Settings(BaseSettings):
@@ -399,9 +428,7 @@ class Settings(BaseSettings):
     @field_validator("ollama_host")
     @classmethod
     def validate_ollama_host(cls, v: str) -> str:
-        if not (v.startswith("http://") or v.startswith("https://")):
-            raise ValueError(f"Ollama host must begin with http:// or https://: {v}")
-        return v.rstrip("/")
+        return validate_http_url(v, label="Ollama host")
 
 
 @lru_cache()

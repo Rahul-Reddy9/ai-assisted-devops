@@ -4,7 +4,7 @@
 
 from typing import List, Optional
 
-from devops_ai.core.config import get_settings
+from devops_ai.core.config import get_settings, validate_http_url
 from devops_ai.core.exceptions import (
     EmbeddingDimensionMismatchError,
     EmbeddingProviderError,
@@ -27,7 +27,8 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
     ) -> None:
         settings = get_settings()
         self._model = model or settings.rag_embedding_model
-        self._host = (host or settings.ollama_host).rstrip("/")
+        raw_host = host if host is not None else settings.ollama_host
+        self._host = validate_http_url(raw_host, label="Ollama host")
         self._dimension = dimension if dimension is not None else settings.rag_embedding_dimension
         self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
         self.provider_name = "ollama"

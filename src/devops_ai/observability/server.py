@@ -4,13 +4,15 @@
 
 import http.server
 import json
+import socket
 from socketserver import ThreadingMixIn
+import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 from prometheus_client import CONTENT_TYPE_LATEST
 from devops_ai.core.config import get_settings
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import _scrub_secrets, get_logger
 from devops_ai.observability.docker_monitor import DockerMonitor
 from devops_ai.observability.health import evaluate_liveness, evaluate_readiness
 from devops_ai.observability.k8s_monitor import K8sMonitor
@@ -23,49 +25,163 @@ from devops_ai.observability.provider_monitor import ProviderMonitor
 
 logger = get_logger("observability.server")
 
+DEFAULT_HANDLER_TIMEOUT_SECONDS = 10.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 32
+_CLIENT_SOCKET_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    TimeoutError,
+    socket.timeout,
+    OSError,
+)
+_OVERLOAD_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Retry-After: 1\r\n"
+    b"Content-Length: 0\r\n"
+    b"Connection: close\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"\r\n"
+)
+
 
 class _ObservabilityHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     """Handles HTTP requests for /metrics, /healthz, and /readyz."""
+
+    timeout = DEFAULT_HANDLER_TIMEOUT_SECONDS
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default stderr HTTP request logging."""
         logger.debug(f"{self.address_string()} - {format % args}")
 
-    def do_GET(self) -> None:
-        path = self.path.split("?")[0].rstrip("/")
-        if not path:
-            path = "/"
+    def _send_security_headers(self) -> None:
+        """Attach baseline defensive HTTP security headers."""
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
 
-        if path in ("/healthz", "/livez"):
-            payload = evaluate_liveness()
-            self._send_json(200, payload)
-        elif path == "/readyz":
-            status_code, payload = evaluate_readiness()
-            self._send_json(status_code, payload)
-        elif path == "/metrics":
-            data = get_prometheus_exposition()
-            self.send_response(200)
-            self.send_header("Content-Type", CONTENT_TYPE_LATEST)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        else:
-            self._send_json(
-                404, {"error": "Not Found", "supported_paths": ["/healthz", "/readyz", "/metrics"]}
-            )
+    def do_GET(self) -> None:
+        response_started = False
+        try:
+            path = self.path.split("?")[0].rstrip("/")
+            if not path:
+                path = "/"
+
+            if path in ("/healthz", "/livez"):
+                payload = evaluate_liveness()
+                response_started = True
+                self._send_json(200, payload)
+            elif path == "/readyz":
+                status_code, payload = evaluate_readiness()
+                response_started = True
+                self._send_json(status_code, payload)
+            elif path == "/metrics":
+                data = get_prometheus_exposition()
+                response_started = True
+                self.send_response(200)
+                self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+                self.send_header("Content-Length", str(len(data)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                response_started = True
+                self._send_json(
+                    404,
+                    {
+                        "error": "Not Found",
+                        "supported_paths": ["/healthz", "/readyz", "/metrics"],
+                    },
+                )
+        except _CLIENT_SOCKET_ERRORS as exc:
+            logger.debug(f"HTTP client socket interrupted or timed out: {type(exc).__name__}")
+        except Exception as exc:
+            logger.error(f"Unexpected HTTP request handler error: {_scrub_secrets(str(exc))}")
+            if not response_started:
+                try:
+                    self._send_json(500, {"error": "Internal Server Error"})
+                except _CLIENT_SOCKET_ERRORS:
+                    pass
 
     def _send_json(self, status_code: int, data: dict) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
 
 class _ThreadedHTTPServer(ThreadingMixIn, http.server.HTTPServer):
+    """Threaded observability HTTP server with bounded request concurrency."""
+
     daemon_threads = True
     allow_reuse_address = True
+    block_on_close = False
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+    ) -> None:
+        if max_concurrent_requests < 1:
+            raise ValueError(f"max_concurrent_requests must be >= 1, got {max_concurrent_requests}")
+        self.max_concurrent_requests = max_concurrent_requests
+        self._request_semaphore = threading.BoundedSemaphore(max_concurrent_requests)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def _reject_overloaded_request(self, request: socket.socket) -> None:
+        """Send fast HTTP 503 response and close rejected socket when concurrency is saturated."""
+        try:
+            # Drain queued client request bytes before closing to prevent TCP RST on Windows/Linux.
+            request.settimeout(0.05)
+            try:
+                request.recv(4096)
+            except _CLIENT_SOCKET_ERRORS:
+                pass
+            request.settimeout(1.0)
+            request.sendall(_OVERLOAD_RESPONSE)
+        except _CLIENT_SOCKET_ERRORS:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request: socket.socket, client_address: Tuple[str, int]) -> None:
+        """Acquire a concurrency permit before spawning a request handler thread."""
+        if not self._request_semaphore.acquire(blocking=False):
+            logger.warning(
+                f"Rejecting HTTP request from {client_address[0]}: concurrency limit "
+                f"({self.max_concurrent_requests}) reached."
+            )
+            self._reject_overloaded_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_semaphore.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket, client_address: Tuple[str, int]
+    ) -> None:
+        """Execute request handling and always release the concurrency semaphore permit."""
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_semaphore.release()
+
+    def handle_error(self, request: socket.socket, client_address: Tuple[str, int]) -> None:
+        """Log unexpected server socket errors safely without dumping raw tracebacks to stderr."""
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, _CLIENT_SOCKET_ERRORS):
+            logger.debug(
+                f"HTTP connection closed or timed out for {client_address[0]}: {type(exc).__name__}"
+            )
+            return
+        msg = _scrub_secrets(str(exc)) if exc is not None else "unknown error"
+        logger.error(f"Unhandled HTTP server error for {client_address[0]}: {msg}")
 
 
 class MetricsServer:
@@ -78,12 +194,16 @@ class MetricsServer:
         probe_interval_seconds: Optional[float] = None,
         enable_health_poller: bool = True,
         shutdown_grace_seconds: Optional[float] = None,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
     ) -> None:
+        if max_concurrent_requests < 1:
+            raise ValueError(f"max_concurrent_requests must be >= 1, got {max_concurrent_requests}")
         self.host = host
         self.port = port
         self.probe_interval_seconds = probe_interval_seconds
         self.enable_health_poller = enable_health_poller
         self.shutdown_grace_seconds = shutdown_grace_seconds
+        self.max_concurrent_requests = max_concurrent_requests
         self._server: Optional[_ThreadedHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._poller_thread: Optional[threading.Thread] = None
@@ -331,7 +451,11 @@ class MetricsServer:
                 if not worker.is_alive():
                     self._active_probe_threads.pop(name, None)
 
-        self._server = _ThreadedHTTPServer((self.host, self.port), _ObservabilityHTTPRequestHandler)
+        self._server = _ThreadedHTTPServer(
+            (self.host, self.port),
+            _ObservabilityHTTPRequestHandler,
+            max_concurrent_requests=self.max_concurrent_requests,
+        )
         self._thread = threading.Thread(
             target=lambda: self._server.serve_forever(poll_interval=0.1),
             name="devops-ai-metrics-http",
