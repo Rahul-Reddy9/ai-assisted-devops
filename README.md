@@ -906,6 +906,7 @@ flowchart LR
 ```
 
 ### Container Security Features
+- **Digest-Pinned Multi-Stage Base:** Both `builder` and `runtime` stages in [`Dockerfile`](Dockerfile) pin `python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34` (multi-arch OCI index).
 - **Dedicated Non-Root User:** Runs strictly as non-root user `devopsai` (`UID:GID 10001:10001`), adhering to enterprise container security standards and preventing privilege escalation.
 - **No Embedded Credentials:** The `.dockerignore` strictly excludes `.env` files, local caches (`.pytest_cache`, `.ruff_cache`), and git history (`.git`). Cloud credentials and API keys are never baked into image layers.
 - **Slim Attack Surface:** Omits shell utilities, compilers, and test suites from the runtime image.
@@ -1106,13 +1107,19 @@ Application data, Prometheus time-series metrics, and Grafana session states are
 docker compose down -v
 ```
 
-### Operational Runbooks & Kubernetes Deployment (Phase 8.4)
+### Operational Runbooks & Kubernetes Deployment (Phase 8.4 & Stage 4A Hardening)
 Dedicated day-2 operational runbooks and Kustomize Kubernetes manifests are available under [`docs/runbooks/`](docs/runbooks/README.md) and `k8s/`:
+- [Security Policy (`SECURITY.md`)](SECURITY.md)
 - [Runbook Index](docs/runbooks/README.md)
 - [Docker Compose Deployment Runbook](docs/runbooks/deployment-docker-compose.md)
 - [Kubernetes Deployment Runbook (Kustomize)](docs/runbooks/deployment-kubernetes.md)
 - [Operations, Spool Compaction, Backup & Recovery Runbook](docs/runbooks/operations-backup-recovery.md)
 - [Troubleshooting & Security Operations Runbook](docs/runbooks/troubleshooting-and-security.md)
+
+Key Kubernetes security controls in `k8s/base/`:
+- **Scoped Network Isolation (`k8s/base/networkpolicy.yaml`):** Restricts TCP `9090` ingress to Prometheus (`devops-ai` and `monitoring` namespaces) and restricts egress to `kube-system` DNS (`53/UDP+TCP`), HTTPS (`443/TCP`), and Ollama (`11434/TCP`) while excluding `169.254.169.254/32` (enforcement depends on the cluster CNI, e.g., Calico/Cilium vs. default `kindnet`).
+- **Mandatory Grafana Admin Secret:** Optional [`k8s/base/monitoring/grafana.yaml`](k8s/base/monitoring/grafana.yaml) requires creating `devops-ai-grafana-secrets` (`GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`) beforehand; otherwise the Pod stays in `CreateContainerConfigError`.
+- **Production Image Pinning:** Pin an immutable release tag (`v*`) or SHA-256 digest (`@sha256:<digest>`) in production overlays rather than `:latest`.
 
 ---
 
@@ -1149,7 +1156,7 @@ flowchart TD
     end
 
     subgraph Job_Security["4. Dependency Security Audit"]
-        S1["Install Project & Dependencies"]
+        S1["Install Project & .[observability] Extras"]
         S2["Audit Dependencies: pip-audit"]
         S1 --> S2
     end
@@ -1164,8 +1171,9 @@ flowchart TD
 - **Multi-Version Python Matrix:** Validates full backward and forward compatibility across Python 3.10, 3.11, 3.12, and 3.13 using standard `ubuntu-latest` runners.
 - **Strict Quality Enforcement:** Fails immediately on any code style violations or unformatted code via `ruff`.
 - **Pure-Python Wheel Verification:** Validates that `hatchling` successfully compiles `devops_ai-0.1.0-py3-none-any.whl` and uploads the wheel artifact for 7-day retention.
-- **Dependency Security Auditing:** Uses `pip-audit` to detect known vulnerabilities across direct and transitive dependencies against the PyPA advisory database.
-- **Least-Privilege Security:** The workflow enforces `permissions: contents: read` and runs with non-privileged access.
+- **Dependency Security Auditing:** Installs `setuptools>=84.1.0` and `.[observability]` (matching the production [`Dockerfile`](Dockerfile) dependency surface) and runs `pip-audit` against direct and transitive runtime dependencies.
+- **Immutable Supply-Chain Pins:** All third-party GitHub Actions in [`ci.yml`](.github/workflows/ci.yml) and [`publish.yml`](.github/workflows/publish.yml) are pinned to full 40-character commit SHAs.
+- **Least-Privilege Security:** `ci.yml` enforces `permissions: contents: read` at the workflow level.
 - **Concurrency Management:** Automatically cancels obsolete pull request runs when new commits are pushed, preventing resource contention.
 
 ### Running Validation Locally
@@ -1183,7 +1191,8 @@ pytest -v
 # 3. Compile and verify the distribution wheel
 python -m build --wheel
 
-# 4. Audit dependencies for known vulnerabilities
+# 4. Audit core + [observability] dependencies for known vulnerabilities
+pip install -e ".[observability]"
 pip-audit --progress-spinner off \
   --ignore-vuln PYSEC-2026-311 \
   --ignore-vuln PYSEC-2026-3813 \
@@ -1193,7 +1202,7 @@ pip-audit --progress-spinner off \
 
 ### Upstream Dependency Security Advisories & Documented Residual Risk
 
-The continuous security audit pipeline executes `pip-audit` against all project dependencies. As of the current security review, four known upstream security advisories exist for `chromadb` (version `1.5.9`) that remain unresolved upstream (no fixed releases are currently available on PyPI):
+The continuous security audit pipeline executes `pip-audit` against the installed core and `[observability]` runtime dependency surface (and pre-push Trivy scans in [`publish.yml`](.github/workflows/publish.yml)). As of the current security review, four known upstream security advisories exist for `chromadb` (version `1.5.9`) that remain unresolved upstream (no fixed releases are currently available on PyPI):
 
 - **CVE-2026-45829** (`PYSEC-2026-311`): Pre-authentication code injection in standalone Chroma server.
 - **CVE-2026-45830** (`PYSEC-2026-3813`): Arbitrary collection read/write authorization bypass in multi-tenant server.
@@ -1216,7 +1225,7 @@ Production container images for DevOps AI are automatically built and published 
 ### 1. Image Registry Location
 Published container images are hosted at:
 ```text
-ghcr.io/<owner>/ai-assisted-devops:<tag>
+ghcr.io/rahul-reddy9/ai-assisted-devops:<tag>
 ```
 
 ### 2. Automated Publishing Pipeline
@@ -1224,39 +1233,54 @@ The publication workflow triggers automatically on:
 - **Pushes to `main` (Default Branch):** Publishes the branch tag (`main`), short commit SHA (`sha-<hash>`), and the `latest` tag (`type=raw,value=latest,enable={{is_default_branch}}`). Default-branch builds publish `latest`.
 - **Version Tags (`v*`):** Publishes semantic version tags (e.g., `1.0.0`, `1.0`, `1`) and short commit SHA tags (`sha-<hash>`). Version-tag builds do NOT publish `latest` unless explicitly configured.
 - **Manual Dispatch (`workflow_dispatch`):** Supports on-demand builds directly from the GitHub Actions console.
+- **Publish Concurrency Safety:** Sets `concurrency.cancel-in-progress: false` so active `main` or release tag publications are not cancelled mid-push.
+- **Pre-Push Trivy Vulnerability Gates:** Before logging into GHCR or pushing, `aquasecurity/trivy-action` (`ignore-unfixed: false`) prints a `HIGH,CRITICAL` report (`exit-code: "0"`) and fails the job (`exit-code: "1"`) on any `CRITICAL` finding outside a temporary `.trivyignore.chromadb` covering only the four documented ChromaDB exceptions (cleaned up via `if: always()`).
+- **SBOM & OIDC Provenance Attestations:** `docker/build-push-action` generates BuildKit SPDX SBOMs (`sbom: true`) and SLSA provenance (`provenance: mode=max`) in the OCI index, and `actions/attest-build-provenance` signs and pushes GitHub OIDC SLSA provenance (`push-to-registry: true`). Standalone Cosign container manifest signing is not currently configured (see [`SECURITY.md`](SECURITY.md)).
 - *Pull requests never publish container images.*
 
 ### 3. Required GitHub Repository Package Permissions
-The workflow uses the standard `${{ secrets.GITHUB_TOKEN }}` with explicit permissions:
+The workflow enforces minimal explicit permissions (`publish.yml`):
 ```yaml
 permissions:
   contents: read
   packages: write
+  id-token: write      # Sigstore OIDC token for actions/attest-build-provenance
+  attestations: write  # Persist signed provenance attestations via GitHub API
 ```
 Ensure that GitHub Actions is granted **Read and write permissions** under **Settings > Actions > General > Workflow permissions** in your repository.
 
-### 4. Pulling the Published Image
-To pull the latest production image from GHCR:
+### 4. Pulling & Verifying Published Images
+For development evaluation, pull by tag; **for production deployments, pin a release tag (`v*`) or immutable SHA-256 digest (`@sha256:<digest>`)**:
 ```bash
-docker pull ghcr.io/<owner>/ai-assisted-devops:latest
+# Inspect image digest and OCI index metadata
+docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops:latest
+
+# Inspect raw OCI index JSON (including BuildKit SBOM and provenance descriptors)
+docker buildx imagetools inspect --raw ghcr.io/rahul-reddy9/ai-assisted-devops:latest
+
+# Pull by immutable SHA-256 digest
+docker pull ghcr.io/rahul-reddy9/ai-assisted-devops@sha256:<digest>
+
+# Verify GitHub OIDC-signed SLSA build provenance attestation
+gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops@sha256:<digest> --owner Rahul-Reddy9
 ```
 
 ### 5. Running the Published Image
 Run any CLI subcommand directly using the published image:
 ```bash
 # Print version and build information
-docker run --rm ghcr.io/<owner>/ai-assisted-devops:latest version
+docker run --rm ghcr.io/rahul-reddy9/ai-assisted-devops:latest version
 
 # Execute offline FinOps billing analysis
 docker run --rm \
   -v $(pwd)/billing_data:/app/data \
-  ghcr.io/<owner>/ai-assisted-devops:latest finops analyze /app/data/sample_costs.csv
+  ghcr.io/rahul-reddy9/ai-assisted-devops:latest finops analyze /app/data/sample_costs.csv
 
 # Run the standalone Prometheus metrics daemon
 docker run -d \
   --name devops-ai-metrics \
   -p 9090:9090 \
-  ghcr.io/<owner>/ai-assisted-devops:latest metrics serve --host 0.0.0.0 --port 9090
+  ghcr.io/rahul-reddy9/ai-assisted-devops:latest metrics serve --host 0.0.0.0 --port 9090
 ```
 
 ### 6. Production Deployment with Docker Compose (GHCR Image)
@@ -1267,7 +1291,7 @@ By default, `docker-compose.yml` builds from local source (`devops-ai:local`). T
 cp .env.production.example .env
 
 # 2. Specify the published GHCR image
-export DEVOPS_AI_IMAGE=ghcr.io/<owner>/ai-assisted-devops:latest
+export DEVOPS_AI_IMAGE=ghcr.io/rahul-reddy9/ai-assisted-devops:latest
 
 # 3. Launch the monitoring stack with the remote image
 docker compose up -d
@@ -1294,7 +1318,7 @@ GitHub Actions will automatically build the image, extract semantic version tags
 ### 9. Inspecting Published Image Tags
 To inspect published packages and tags:
 - In GitHub, navigate to **Code > Packages** on the repository page.
-- URL: `https://github.com/<owner>/ai-assisted-devops/pkgs/container/ai-assisted-devops`
+- URL: `https://github.com/Rahul-Reddy9/ai-assisted-devops/pkgs/container/ai-assisted-devops`
 
 ### 10. Troubleshooting GHCR Authentication & Access
 - **`unauthorized: authentication required`:** If pulling from a private package repository, authenticate via Docker CLI:
@@ -1308,7 +1332,8 @@ To inspect published packages and tags:
 ---
 
 ## Security & Reliability Principles
+See [`SECURITY.md`](SECURITY.md) for the vulnerability reporting policy and artifact verification instructions.
 - **Read-Only Operations:** All container and Kubernetes monitoring commands operate in a strictly non-mutating manner. The suite never modifies, scales, restarts, or deletes running workloads.
-- **Zero-Hang Timeout Enforcement:** All network calls, health probes, Docker queries, and Kubernetes API requests enforce strict timeouts, ensuring commands never hang when external services or daemons are unreachable.
-- **Secret Scrubbing:** Credentials, API tokens, passwords, and authorization headers are sanitized and redacted from logs, CLI output, and error messages via regex pattern matching and `SecretStr` masking.
+- **Hardened HTTP & Timeout Controls:** Background probes enforce strict timeouts, while the observability HTTP server ([`server.py`](src/devops_ai/observability/server.py)) applies `10.0s` socket timeouts, bounded request concurrency (`max_concurrent_requests = 32` returning `503`), sanitized `500` responses, and `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` headers.
+- **Strict URL Validation & Secret Redaction:** Ollama constructors and `Settings` validate `http://` and `https://` URLs via `validate_http_url()`. `/readyz` (`redact_url_credentials()`), structured logging (`_scrub_secrets()`), and `OllamaProvider` error handling redact embedded URL userinfo/query credentials, API tokens, and passwords, while CLI `_sanitize_cli_text()` and `SecretStr` mask configured API keys and sensitive settings.
 - **Static Heuristic Validation:** Built-in validators catch common security vulnerabilities (e.g. root containers, exposed internal ports, invalid Kubernetes replica counts) prior to deployment.
