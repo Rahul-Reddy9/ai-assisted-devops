@@ -387,7 +387,7 @@ def test_component_health_configured_integrations_and_sqlite_readonly_failure(tm
         metrics_server_url="http://127.0.0.1:9090",
         prometheus_url="http://user:pw@prom.local:9091",
         grafana_url="http://127.0.0.1:3000",
-        google_api_key=SecretStr("AIzaSyFakeConfiguredGeminiKey1234567890"),
+        google_api_key=SecretStr("test-google-api-key"),
     )
     provider_monitor = ProviderMonitor()
     prom_service = PrometheusQueryService(settings)
