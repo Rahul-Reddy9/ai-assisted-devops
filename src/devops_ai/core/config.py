@@ -492,6 +492,55 @@ class Settings(BaseSettings):
         default=None,
         description="Optional Prometheus HTTP base URL for historical telemetry queries",
     )
+    metrics_server_url: Optional[str] = Field(
+        default=None,
+        description="Optional MetricsServer HTTP base URL for readiness and exposition fallback",
+    )
+    grafana_url: Optional[str] = Field(
+        default=None,
+        description="Optional Grafana HTTP base URL for internal health probing",
+    )
+    dashboard_grafana_public_url: Optional[str] = Field(
+        default=None,
+        description="Optional browser-accessible Grafana URL for external dashboard links",
+    )
+    dashboard_probe_timeout_seconds: float = Field(
+        default=2.0,
+        ge=0.5,
+        le=15.0,
+        description="Bounded timeout in seconds for each independent dashboard health probe",
+    )
+    dashboard_health_cache_ttl_seconds: float = Field(
+        default=10.0,
+        ge=0.0,
+        le=300.0,
+        description="TTL in seconds for cached dashboard component health probe results",
+    )
+    dashboard_prometheus_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=30.0,
+        description="HTTP timeout in seconds for restricted backend Prometheus queries",
+    )
+    dashboard_metrics_cache_ttl_seconds: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=60.0,
+        description="TTL in seconds for cached Prometheus/fallback metrics summary and series",
+    )
+    dashboard_api_metrics_enabled: bool = Field(
+        default=True,
+        description="Enable low-cardinality HTTP request metrics middleware on FastAPI API",
+    )
+    dashboard_metrics_excluded_routes: List[str] = Field(
+        default_factory=lambda: [
+            "/api/v1/health",
+            "/api/v1/health/details",
+            "/api/v1/metrics/summary",
+            "/api/v1/metrics/timeseries",
+        ],
+        description="Route templates excluded from API HTTP metrics to prevent self-monitoring skew",
+    )
 
     @field_validator("rag_embedding_provider")
     @classmethod
@@ -526,6 +575,18 @@ class Settings(BaseSettings):
         if v is None or not v.strip():
             return None
         return validate_http_url(v, label="Prometheus URL")
+
+    @field_validator("metrics_server_url", "grafana_url", "dashboard_grafana_public_url")
+    @classmethod
+    def validate_optional_http_urls(cls, v: Optional[str], info) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        label_map = {
+            "metrics_server_url": "MetricsServer URL",
+            "grafana_url": "Grafana URL",
+            "dashboard_grafana_public_url": "Grafana public URL",
+        }
+        return validate_http_url(v, label=label_map.get(info.field_name or "", "Dashboard URL"))
 
     @field_validator("api_cors_origins")
     @classmethod

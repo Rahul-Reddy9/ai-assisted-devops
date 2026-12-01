@@ -3,6 +3,7 @@
 """FastAPI application factory, security middleware, and standardized exception handling."""
 
 from contextlib import asynccontextmanager
+import time
 from typing import Optional
 import uuid
 
@@ -41,6 +42,10 @@ from devops_ai.core.exceptions import (
     VectorStoreError,
 )
 from devops_ai.core.logging import _scrub_secrets, get_logger
+from devops_ai.observability.metrics import (
+    API_HTTP_ACTIVE_REQUESTS,
+    record_api_http_request,
+)
 
 logger = get_logger("api.app")
 
@@ -134,18 +139,57 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"],
     )
 
+    excluded_metric_routes = frozenset(
+        (p.rstrip("/") or "/") for p in resolved_settings.dashboard_metrics_excluded_routes
+    )
+    metrics_enabled = bool(resolved_settings.dashboard_api_metrics_enabled)
+
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
         request_id = str(uuid.uuid4())
         request.state.request_id = request_id
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault("X-Request-ID", request_id)
-        if request.url.path.startswith(_NO_STORE_PREFIXES):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+        normalized_path = request.url.path.rstrip("/") or "/"
+        # Exclude CORS preflight OPTIONS requests intercepted by CORSMiddleware before
+        # routing so browser preflights do not pollute the '_unmatched' route metric.
+        is_cors_preflight = (
+            request.method.upper() == "OPTIONS"
+            and "origin" in request.headers
+            and "access-control-request-method" in request.headers
+        )
+        track_metrics = (
+            metrics_enabled
+            and not is_cors_preflight
+            and normalized_path not in excluded_metric_routes
+        )
+        started = time.monotonic()
+        status_code = 500
+        if track_metrics:
+            API_HTTP_ACTIVE_REQUESTS.inc()
+        try:
+            response = await call_next(request)
+            status_code = int(response.status_code)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            response.headers.setdefault("X-Request-ID", request_id)
+            if request.url.path.startswith(_NO_STORE_PREFIXES):
+                response.headers["Cache-Control"] = "no-store"
+            return response
+        finally:
+            if track_metrics:
+                elapsed = max(0.0, time.monotonic() - started)
+                API_HTTP_ACTIVE_REQUESTS.dec()
+                matched_route = request.scope.get("route")
+                route_template = getattr(matched_route, "path", None)
+                if route_template and (route_template.rstrip("/") or "/") in excluded_metric_routes:
+                    pass
+                else:
+                    record_api_http_request(
+                        method=request.method,
+                        route=route_template or "_unmatched",
+                        status_code=status_code,
+                        duration_seconds=elapsed,
+                    )
 
     @app.exception_handler(APIHTTPError)
     async def api_http_error_handler(request: Request, exc: APIHTTPError) -> JSONResponse:

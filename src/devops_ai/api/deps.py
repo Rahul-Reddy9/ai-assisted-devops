@@ -12,6 +12,11 @@ from devops_ai.api.db import (
     UserRepository,
 )
 from devops_ai.api.jobs import JobManager
+from devops_ai.api.observability_service import (
+    ComponentHealthService,
+    LocalMetricsFallbackService,
+    PrometheusQueryService,
+)
 from devops_ai.api.security import LoginRateLimiter, resolve_signing_key
 from devops_ai.core.config import Settings
 from devops_ai.observability.docker_monitor import DockerMonitor
@@ -35,6 +40,9 @@ class APIContainer:
     docker_monitor: DockerMonitor
     k8s_monitor: K8sMonitor
     provider_monitor: ProviderMonitor
+    prometheus_service: PrometheusQueryService
+    component_health: ComponentHealthService
+    metrics_reader: LocalMetricsFallbackService
 
     @classmethod
     def build(cls, settings: Settings) -> "APIContainer":
@@ -69,6 +77,18 @@ class APIContainer:
             max_attempts=settings.dashboard_login_rate_limit_attempts,
             window_seconds=settings.dashboard_login_rate_limit_window_seconds,
         )
+        provider_monitor = ProviderMonitor()
+        prometheus_service = PrometheusQueryService(settings)
+        component_health = ComponentHealthService(
+            settings=settings,
+            db=db,
+            provider_monitor=provider_monitor,
+            prometheus_service=prometheus_service,
+        )
+        metrics_reader = LocalMetricsFallbackService(
+            settings=settings,
+            prometheus_service=prometheus_service,
+        )
 
         return cls(
             settings=settings,
@@ -82,10 +102,15 @@ class APIContainer:
             rate_limiter=rate_limiter,
             docker_monitor=DockerMonitor(),
             k8s_monitor=K8sMonitor(),
-            provider_monitor=ProviderMonitor(),
+            provider_monitor=provider_monitor,
+            prometheus_service=prometheus_service,
+            component_health=component_health,
+            metrics_reader=metrics_reader,
         )
 
     def close(self) -> None:
+        # Preserve shared PROMETHEUS_MULTIPROC_DIR shards across API restarts;
+        # process exit cleanup is handled cleanly via atexit in observability/metrics.py.
         self.job_manager.shutdown(wait=True)
         self.k8s_monitor.close()
         self.provider_monitor.close()

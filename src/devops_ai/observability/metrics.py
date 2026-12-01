@@ -3,13 +3,14 @@
 """Prometheus metrics registry, collectors, and low-cardinality telemetry."""
 
 import atexit
+import math
 import os
 from pathlib import Path
 import re
 import socket
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 from prometheus_client import (
     CollectorRegistry,
@@ -20,6 +21,7 @@ from prometheus_client import (
 )
 import prometheus_client.mmap_dict as prometheus_mmap_dict
 from prometheus_client.multiprocess import MultiProcessCollector
+from prometheus_client.parser import text_string_to_metric_families
 import prometheus_client.values as prometheus_values
 from devops_ai.core.config import get_settings
 from devops_ai.core.logging import get_logger
@@ -226,6 +228,38 @@ FINOPS_SAVINGS_IDENTIFIED_DOLLARS = Counter(
     "Cumulative monthly dollar savings identified by savings type and resource category",
     ["savings_type", "category"],
     registry=METRICS_REGISTRY,
+)
+
+# Phase 9 Stage 9.4.1 FastAPI HTTP Telemetry (bounded low-cardinality labels)
+API_HTTP_REQUESTS_TOTAL = Counter(
+    "devops_ai_api_http_requests_total",
+    "Total FastAPI dashboard HTTP requests",
+    ["method", "route", "status_class"],
+    registry=METRICS_REGISTRY,
+)
+
+API_HTTP_REQUEST_DURATION_SECONDS = Histogram(
+    "devops_ai_api_http_request_duration_seconds",
+    "Duration of FastAPI dashboard HTTP requests in seconds",
+    ["method", "route"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0],
+    registry=METRICS_REGISTRY,
+)
+
+API_HTTP_ACTIVE_REQUESTS = Gauge(
+    "devops_ai_api_http_active_requests",
+    "Current in-flight FastAPI dashboard HTTP requests",
+    registry=METRICS_REGISTRY,
+    multiprocess_mode="livesum",
+)
+
+_ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_SAFE_ROUTE_TEMPLATE_RE = re.compile(r"^/[A-Za-z0-9_./{}-]{0,127}$")
+_RAW_ID_SEGMENT_RE = re.compile(r"/(?:[0-9a-f]{16,}|[0-9]{4,})(?:/|$)", re.IGNORECASE)
+# Hyphenated UUID form e.g. 550e8400-e29b-41d4-a716-446655440000 (8-4-4-4-12 hex groups)
+_HYPHENATED_UUID_RE = re.compile(
+    r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:/|$)",
+    re.IGNORECASE,
 )
 
 
@@ -774,6 +808,75 @@ def record_finops_anomaly_identified(severity: str) -> None:
         severity.upper() if severity.upper() in ("LOW", "MEDIUM", "HIGH", "CRITICAL") else "MEDIUM"
     )
     FINOPS_ANOMALIES_IDENTIFIED_TOTAL.labels(severity=safe_sev).inc()
+
+
+def sanitize_api_route_label(route: Optional[str]) -> str:
+    """Normalize a FastAPI route template to a bounded, low-cardinality metric label."""
+    if not route or not isinstance(route, str):
+        return "_unmatched"
+    cleaned = route.strip()
+    if cleaned in ("_unmatched", "_other"):
+        return cleaned
+    if len(cleaned) > 128 or not _SAFE_ROUTE_TEMPLATE_RE.fullmatch(cleaned):
+        return "_other"
+    if _RAW_ID_SEGMENT_RE.search(cleaned):
+        return "_other"
+    if _HYPHENATED_UUID_RE.search(cleaned):
+        return "_other"
+    return cleaned
+
+
+def record_api_http_request(
+    method: str,
+    route: Optional[str],
+    status_code: int,
+    duration_seconds: float,
+) -> None:
+    """Record FastAPI HTTP request count and duration using strictly bounded labels."""
+    raw_method = method.upper().strip() if isinstance(method, str) else "OTHER"
+    safe_method = raw_method if raw_method in _ALLOWED_HTTP_METHODS else "OTHER"
+    safe_route = sanitize_api_route_label(route)
+    if 200 <= status_code < 300:
+        status_class = "2xx"
+    elif 300 <= status_code < 400:
+        status_class = "3xx"
+    elif 400 <= status_code < 500:
+        status_class = "4xx"
+    elif status_code >= 500:
+        status_class = "5xx"
+    else:
+        status_class = "other"
+
+    API_HTTP_REQUESTS_TOTAL.labels(
+        method=safe_method,
+        route=safe_route,
+        status_class=status_class,
+    ).inc()
+    if duration_seconds >= 0:
+        API_HTTP_REQUEST_DURATION_SECONDS.labels(
+            method=safe_method,
+            route=safe_route,
+        ).observe(duration_seconds)
+
+
+def parse_prometheus_exposition(exposition_text: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Parse Prometheus text exposition format into finite samples keyed by metric name."""
+    samples_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    if not exposition_text or not exposition_text.strip():
+        return samples_by_name
+
+    for family in text_string_to_metric_families(exposition_text):
+        for sample in family.samples:
+            val = float(sample.value)
+            if not math.isfinite(val):
+                continue
+            samples_by_name.setdefault(sample.name, []).append(
+                {
+                    "labels": dict(sample.labels),
+                    "value": val,
+                }
+            )
+    return samples_by_name
 
 
 def get_prometheus_exposition(force_refresh: bool = False) -> bytes:
