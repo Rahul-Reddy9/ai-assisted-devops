@@ -185,3 +185,170 @@ class JobListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class LivenessStatus(BaseModel):
+    """Process liveness payload emitted by evaluate_liveness()."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    service: str
+    version: str
+    uptime_seconds: float
+    timestamp: str
+
+
+class ReadinessCheckDetail(BaseModel):
+    """Single runtime readiness check result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    message: str
+
+
+class ReadinessStatus(BaseModel):
+    """Local runtime readiness payload emitted by evaluate_readiness()."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    service: str
+    version: str
+    checks: Dict[str, ReadinessCheckDetail]
+    timestamp: str
+
+
+class ComponentHealthEntry(BaseModel):
+    """Normalized health entry for a single platform component."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    name: str
+    status: Literal["healthy", "degraded", "unavailable", "unknown", "not_configured"]
+    configured: bool
+    latency_ms: Optional[float] = None
+    detail: str
+    checked_at: str
+    model: Optional[str] = None
+
+
+class PrometheusTargetEntry(BaseModel):
+    """Sanitized active Prometheus scrape target metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job: str
+    instance: str
+    health: str
+    last_scrape: Optional[str] = None
+    last_error: Optional[str] = None
+    scrape_url: Optional[str] = None
+
+
+class ComponentHealthSnapshotResponse(BaseModel):
+    """Authenticated multi-component infrastructure health snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_status: Literal["healthy", "degraded", "unavailable", "unknown"]
+    checked_at: str
+    cache_ttl_seconds: float
+    liveness: LivenessStatus
+    readiness_status_code: int
+    readiness: ReadinessStatus
+    components: List[ComponentHealthEntry]
+    prometheus_targets: List[PrometheusTargetEntry]
+    target_duplication_warning: Optional[str] = None
+    grafana_public_url: Optional[str] = None
+
+
+class HostMetricsSummary(BaseModel):
+    """Host CPU and memory usage metrics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cpu_usage_percent: Optional[float] = None
+    memory_used_bytes: Optional[float] = None
+    memory_total_bytes: Optional[float] = None
+
+
+class ApiHttpMetricsSummary(BaseModel):
+    """Dashboard FastAPI HTTP request volume, error, and latency summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_requests: Optional[float] = None
+    error_requests_5xx: Optional[float] = None
+    active_requests: Optional[float] = None
+    error_rate_percent: Optional[float] = None
+    avg_latency_seconds: Optional[float] = None
+    p50_latency_seconds: Optional[float] = None
+    p95_latency_seconds: Optional[float] = None
+
+
+class EngineMetricsSummary(BaseModel):
+    """Cumulative DevOps AI engine telemetry counters and active incident gauge."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generation_requests_total: Optional[float] = None
+    generation_failures_total: Optional[float] = None
+    validation_warnings_total: Optional[float] = None
+    validation_errors_total: Optional[float] = None
+    log_anomalies_total: Optional[float] = None
+    active_incidents_total: Optional[float] = None
+    finops_operations_total: Optional[float] = None
+
+
+class MetricsSummaryResponse(BaseModel):
+    """Unified metrics summary sourced from Prometheus, MetricsServer, or local spool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["prometheus", "metrics_server", "local_registry"]
+    prometheus_available: bool
+    collected_at: str
+    window: Literal["5m", "15m", "1h", "6h", "24h"]
+    rate_window: Optional[str] = None
+    counter_semantics: Literal["cumulative"]
+    unavailable_reasons: Dict[str, str]
+    host: HostMetricsSummary
+    api_http: ApiHttpMetricsSummary
+    engine: EngineMetricsSummary
+
+
+class TimeseriesPoint(BaseModel):
+    """Single timestamped numeric sample."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: str
+    value: float
+
+
+class TimeseriesSeries(BaseModel):
+    """Named Prometheus time series."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    points: List[TimeseriesPoint]
+
+
+class MetricsTimeseriesResponse(BaseModel):
+    """Allowlisted Prometheus range query response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metric: str
+    metric_name: str
+    unit: str
+    source: Literal["prometheus", "unavailable"]
+    window: Literal["15m", "1h", "6h", "24h"]
+    step_seconds: int
+    available: bool
+    unavailable_reason: Optional[str] = None
+    series: List[TimeseriesSeries]

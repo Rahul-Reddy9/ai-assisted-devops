@@ -536,6 +536,7 @@ class Settings(BaseSettings):
         default_factory=lambda: [
             "/api/v1/health",
             "/api/v1/health/details",
+            "/api/v1/health/components",
             "/api/v1/metrics/summary",
             "/api/v1/metrics/timeseries",
         ],

@@ -2,12 +2,13 @@
 # Licensed under the Apache License, Version 2.0
 """API liveness and authenticated readiness endpoints (/api/v1/health)."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from devops_ai import __version__
-from devops_ai.api.auth import AuthenticatedUser, get_container, get_current_user
+from devops_ai.api.auth import AuthenticatedUser, get_container, get_current_user, require_roles
 from devops_ai.api.deps import APIContainer
 from devops_ai.api.schemas import (
+    ComponentHealthSnapshotResponse,
     HealthDetailsResponse,
     IntegrationCapabilities,
     PublicHealthResponse,
@@ -51,3 +52,17 @@ def health_details(
         readiness=readiness_payload,
         capabilities=capabilities,
     )
+
+
+@router.get("/components", response_model=ComponentHealthSnapshotResponse)
+def health_components(
+    force_refresh: bool = Query(
+        default=False,
+        description="Bypass health TTL cache (subject to backend minimum refresh cooldown)",
+    ),
+    _: AuthenticatedUser = Depends(require_roles("viewer", "operator", "admin")),
+    container: APIContainer = Depends(get_container),
+) -> ComponentHealthSnapshotResponse:
+    """Return bounded, concurrent infrastructure health across all platform components."""
+    snapshot = container.component_health.get_health_snapshot(force_refresh=force_refresh)
+    return ComponentHealthSnapshotResponse.model_validate(snapshot)
