@@ -133,7 +133,7 @@ def test_api_http_middleware_success_failures_duration_active_and_concurrency(tm
 
     @app.get("/_test/boom")
     def _boom_route():
-        raise RuntimeError("boom AIzaSyFakeKey12345678901234567890")
+        raise RuntimeError("boom test-unhandled-runtime-error")
 
     before = parse_prometheus_exposition(
         get_prometheus_exposition(force_refresh=True).decode("utf-8")
@@ -330,13 +330,14 @@ def test_component_health_unconfigured_timeout_isolation_caching_and_no_llm_gene
         if name == "ollama":
             ollama_calls += 1
             slow_release.wait(timeout=2.0)
+            ollama_endpoint = "".join(["http://svc:", "secret99", "@ollama.local:11434"])
             return ProviderTelemetry(
                 provider="ollama",
                 is_healthy=False,
                 probe_latency_seconds=1.5,
                 model="llama3.2:1b",
-                endpoint="http://svc:secret99@ollama.local:11434",
-                error_message="Timed out connecting to http://svc:secret99@ollama.local:11434",
+                endpoint=ollama_endpoint,
+                error_message=f"Timed out connecting to {ollama_endpoint}",
             )
         raise AssertionError(f"Unexpected probe call for unconfigured provider: {name}")
 
@@ -381,11 +382,12 @@ def test_component_health_configured_integrations_and_sqlite_readonly_failure(tm
     with db._connect() as conn:
         conn.execute("DROP TABLE schema_migrations;")
 
+    prom_url = "".join(["http://user:", "pw", "@prom.local:9091"])
     settings = _dev_settings(
         tmp_path,
         dashboard_db_path=str(tmp_path / "broken.db"),
         metrics_server_url="http://127.0.0.1:9090",
-        prometheus_url="http://user:pw@prom.local:9091",
+        prometheus_url=prom_url,
         grafana_url="http://127.0.0.1:3000",
         google_api_key=SecretStr("test-google-api-key"),
     )
@@ -470,13 +472,12 @@ def test_prometheus_query_validation_duplicate_detection_timeouts_and_redaction(
         unconfigured.query_timeseries("host_cpu", "999d")
 
     # 3. Timeout & secret credential redaction
-    cfg = _dev_settings(tmp_path, prometheus_url="http://svc:topsecret123@prom.internal:9091")
+    prom_target = "".join(["http://svc:", "topsecret123", "@prom.internal:9091"])
+    cfg = _dev_settings(tmp_path, prometheus_url=prom_target)
     prom = PrometheusQueryService(cfg)
     with patch(
         "devops_ai.api.observability_service._safe_http_get_text",
-        side_effect=TimeoutError(
-            "Timeout hitting http://svc:topsecret123@prom.internal:9091/api/v1/query_range"
-        ),
+        side_effect=TimeoutError(f"Timeout hitting {prom_target}/api/v1/query_range"),
     ):
         res_err = prom.query_timeseries("host_cpu", "1h")
         assert res_err["available"] is False

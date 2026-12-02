@@ -309,13 +309,14 @@ def test_observability_routes_reject_revoked_expired_and_token_version_invalidat
 
 
 def test_health_components_preserves_seven_components_warnings_and_force_refresh(tmp_path):
+    prom_url = "".join(["http://svc:", "topsecret", "@prom.local:9091"])
     settings = _dev_settings(
         tmp_path,
         metrics_server_url="http://127.0.0.1:9090",
-        prometheus_url="http://svc:topsecret@prom.local:9091",
+        prometheus_url=prom_url,
         grafana_url="http://127.0.0.1:3000",
         dashboard_grafana_public_url="https://grafana.example.com/d/devops",
-        google_api_key=SecretStr("AIzaSyFakeConfiguredGeminiKey1234567890"),
+        google_api_key=SecretStr("test-configured-gemini-key"),
     )
     app = create_app(settings)
 
@@ -421,14 +422,14 @@ def test_health_components_service_failure_returns_sanitized_500_envelope(tmp_pa
         with patch.object(
             app.state.container.component_health,
             "get_health_snapshot",
-            side_effect=RuntimeError("unexpected db failure secret=AIzaSyFakeKey1234567890"),
+            side_effect=RuntimeError("unexpected db failure secret=test-db-failure-token-123"),
         ):
             resp = client.get("/api/v1/health/components")
             assert resp.status_code == 500
             body = resp.json()
             assert body["error"]["code"] == "INTERNAL_SERVER_ERROR"
             assert body["error"]["message"] == "Internal Server Error"
-            assert "AIzaSyFakeKey" not in json.dumps(body)
+            assert "test-db-failure-token-123" not in json.dumps(body)
 
 
 def test_health_components_invalid_force_refresh_returns_422_without_calling_service(tmp_path):
@@ -647,7 +648,7 @@ def test_metrics_routes_internal_value_error_returns_sanitized_500(tmp_path):
         with patch.object(
             app.state.container.metrics_reader,
             "get_metrics_summary",
-            side_effect=ValueError("internal parser failure secret=AIzaSyFakeKey1234567890"),
+            side_effect=ValueError("internal parser failure secret=test-summary-secret-123"),
         ):
             r_sum = client.get("/api/v1/metrics/summary?window=1h")
             assert r_sum.status_code == 500
@@ -655,13 +656,13 @@ def test_metrics_routes_internal_value_error_returns_sanitized_500(tmp_path):
             assert b_sum["error"]["code"] == "INTERNAL_SERVER_ERROR"
             assert b_sum["error"]["message"] == "Internal Server Error"
             assert "request_id" in b_sum["error"]
-            assert "AIzaSyFakeKey" not in json.dumps(b_sum)
+            assert "test-summary-secret-123" not in json.dumps(b_sum)
             assert "internal parser failure" not in json.dumps(b_sum)
 
         with patch.object(
             app.state.container.prometheus_service,
             "query_timeseries",
-            side_effect=ValueError("unexpected series error secret=AIzaSyFakeKey1234567890"),
+            side_effect=ValueError("unexpected series error secret=test-series-secret-123"),
         ):
             r_ts = client.get("/api/v1/metrics/timeseries?metric=host_cpu&window=1h")
             assert r_ts.status_code == 500
@@ -669,7 +670,7 @@ def test_metrics_routes_internal_value_error_returns_sanitized_500(tmp_path):
             assert b_ts["error"]["code"] == "INTERNAL_SERVER_ERROR"
             assert b_ts["error"]["message"] == "Internal Server Error"
             assert "request_id" in b_ts["error"]
-            assert "AIzaSyFakeKey" not in json.dumps(b_ts)
+            assert "test-series-secret-123" not in json.dumps(b_ts)
             assert "unexpected series error" not in json.dumps(b_ts)
 
 

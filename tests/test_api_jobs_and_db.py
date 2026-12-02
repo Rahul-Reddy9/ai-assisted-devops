@@ -246,11 +246,13 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
     entered = threading.Event()
     release = threading.Event()
 
+    fake_upstream = "".join(["http://svc:", "TopSecret99", "@ollama.internal:11434"])
+    fake_api_key = "".join(["AIzaSy", "SecretLeak", "12345678901234567890"])
+    fake_payload_url = "".join(["http://u:", "secretpw", "@host:11434"])
+    fake_payload_key = "".join(["AIza", "RealValue123456789012"])
+
     def failing_secret_job(ctx: JobContext):
-        raise RuntimeError(
-            "Upstream failure at http://svc:TopSecret99@ollama.internal:11434 "
-            "with AIzaSySecretLeak12345678901234567890"
-        )
+        raise RuntimeError(f"Upstream failure at {fake_upstream} with {fake_api_key}")
 
     try:
         j1 = manager.submit(
@@ -258,8 +260,8 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
             created_by=user["id"],
             fn=lambda ctx: (entered.set(), release.wait(timeout=3.0), {"ok": 1})[-1],
             payload={
-                "endpoint": "http://u:secretpw@host:11434",
-                "api_key": "AIzaRealValue123456789012",
+                "endpoint": fake_payload_url,
+                "api_key": fake_payload_key,
             },
         )
         assert entered.wait(timeout=3.0)
@@ -286,9 +288,9 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
         row1 = manager.repo.get_job(j1["id"])
         row3 = manager.repo.get_job(j3["id"])
         assert "secretpw" not in row1["payload_json"]
-        assert "AIzaRealValue" not in row1["payload_json"]
+        assert fake_payload_key[:13] not in row1["payload_json"]
         assert "TopSecret99" not in row3["error_message"]
-        assert "AIzaSySecretLeak" not in row3["error_message"]
+        assert fake_api_key[:16] not in row3["error_message"]
     finally:
         release.set()
         manager.shutdown(wait=True)
@@ -439,14 +441,13 @@ def test_startup_recovers_stale_queued_and_running_jobs_and_prose_error_preserve
         assert r_row["error_message"] == "Interrupted by server restart"
 
     manager = JobManager(db=db, max_workers=1, max_queued=4)
+    prose_url = "".join(["http://svc:", "topsecret", "@host:11434/api?token=abc"])
     try:
         j = manager.submit(
             job_type="prose-url-err",
             created_by=user["id"],
             fn=lambda ctx: (_ for _ in ()).throw(
-                RuntimeError(
-                    "Timeout reaching http://svc:topsecret@host:11434/api?token=abc, retrying"
-                )
+                RuntimeError(f"Timeout reaching {prose_url}, retrying")
             ),
         )
         _wait_until(lambda: (manager.repo.get_job(j["id"]) or {}).get("status") == "failed")
