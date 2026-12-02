@@ -63,6 +63,18 @@ def _metric_sample_sum(samples: dict, metric_name: str, **labels: str) -> float:
     return total
 
 
+def _assert_no_metric_metadata_leak(samples: dict, fragments: tuple[str, ...]) -> None:
+    """Verify raw URL fragments never appear in Prometheus metric names or label dictionaries."""
+    for metric_name, rows in samples.items():
+        for fragment in fragments:
+            assert fragment not in metric_name
+            for row in rows:
+                labels = row.get("labels", {})
+                for label_key, label_val in labels.items():
+                    assert fragment not in str(label_key)
+                    assert fragment not in str(label_val)
+
+
 def test_config_stage_941_defaults_and_url_validation():
     cfg = Settings(app_env="testing")
     assert cfg.prometheus_url is None
@@ -227,9 +239,48 @@ def test_api_http_middleware_success_failures_duration_active_and_concurrency(tm
     assert after_500 - before_500 == 1.0
     assert after_dur_cnt >= 5.0
     assert after_health == before_health
-    assert "99999999" not in str(after)
-    assert "abcdef0123456789" not in str(after)
+    _assert_no_metric_metadata_leak(
+        after,
+        ("99999999", "secret-id", "no-such-route", "abcdef0123456789", "another-random-path"),
+    )
     assert (METRICS_REGISTRY.get_sample_value("devops_ai_api_http_active_requests") or 0.0) == 0.0
+
+
+def test_metric_metadata_leak_check_ignores_numeric_values_but_catches_names_and_labels():
+    safe_samples = {
+        "devops_ai_system_memory_usage_bytes": [{"labels": {}, "value": 99999999.0}],
+        "devops_ai_api_http_requests_total": [
+            {
+                "labels": {"method": "GET", "route": "_unmatched", "status_class": "4xx"},
+                "value": 99999999.0,
+            }
+        ],
+    }
+    _assert_no_metric_metadata_leak(
+        safe_samples,
+        ("99999999", "secret-id", "no-such-route", "abcdef0123456789", "another-random-path"),
+    )
+
+    leaked_label_samples = {
+        "devops_ai_api_http_requests_total": [
+            {
+                "labels": {"method": "GET", "route": "/no-such-route/99999999/secret-id"},
+                "value": 1.0,
+            }
+        ]
+    }
+    for fragment in ("99999999", "secret-id", "no-such-route"):
+        with pytest.raises(AssertionError):
+            _assert_no_metric_metadata_leak(leaked_label_samples, (fragment,))
+
+    leaked_metric_name_samples = {
+        "devops_ai_api_http_another-random-path_abcdef0123456789": [
+            {"labels": {"method": "GET"}, "value": 1.0}
+        ]
+    }
+    for fragment in ("abcdef0123456789", "another-random-path"):
+        with pytest.raises(AssertionError):
+            _assert_no_metric_metadata_leak(leaked_metric_name_samples, (fragment,))
 
 
 def test_multiprocess_api_and_cli_spool_preservation_and_restart(tmp_path: Path):

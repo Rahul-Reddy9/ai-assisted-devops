@@ -164,7 +164,7 @@ def test_execution_deadline_starts_at_started_at_and_timeout_is_immutable(tmp_pa
             job_type="slow",
             created_by=user["id"],
             fn=slow_worker,
-            execution_timeout_seconds=0.06,
+            execution_timeout_seconds=0.5,
             queue_timeout_seconds=5.0,
         )
         assert entered.wait(timeout=3.0)
@@ -177,7 +177,7 @@ def test_execution_deadline_starts_at_started_at_and_timeout_is_immutable(tmp_pa
         assert timed_out["deadline_at"] is not None
         started_dt = datetime.datetime.fromisoformat(timed_out["started_at"])
         deadline_dt = datetime.datetime.fromisoformat(timed_out["deadline_at"])
-        assert pytest.approx((deadline_dt - started_dt).total_seconds(), abs=0.05) == 0.06
+        assert pytest.approx((deadline_dt - started_dt).total_seconds(), abs=0.05) == 0.5
         assert timed_out["error_message"] == "Job exceeded execution deadline"
         assert timed_out["result_json"] is None
 
