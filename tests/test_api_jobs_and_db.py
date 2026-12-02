@@ -246,13 +246,11 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
     entered = threading.Event()
     release = threading.Event()
 
-    fake_upstream = "".join(["http://svc:", "TopSecret99", "@ollama.internal:11434"])
-    fake_api_key = "".join(["AIzaSy", "SecretLeak", "12345678901234567890"])
-    fake_payload_url = "".join(["http://u:", "secretpw", "@host:11434"])
-    fake_payload_key = "".join(["AIza", "RealValue123456789012"])
-
     def failing_secret_job(ctx: JobContext):
-        raise RuntimeError(f"Upstream failure at {fake_upstream} with {fake_api_key}")
+        raise RuntimeError(
+            "Upstream failure at http://testuser:testpass@ollama.internal:11434 "
+            "with api_key=test-provider-credential Bearer test-token-value"
+        )
 
     try:
         j1 = manager.submit(
@@ -260,8 +258,8 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
             created_by=user["id"],
             fn=lambda ctx: (entered.set(), release.wait(timeout=3.0), {"ok": 1})[-1],
             payload={
-                "endpoint": fake_payload_url,
-                "api_key": fake_payload_key,
+                "endpoint": "http://testuser:testpass@host:11434",
+                "api_key": "test-provider-credential",
             },
         )
         assert entered.wait(timeout=3.0)
@@ -287,10 +285,15 @@ def test_queued_cancel_and_queue_saturation_and_secret_scrubbing(tmp_path):
         _wait_until(lambda: (manager.repo.get_job(j3["id"]) or {}).get("status") == "failed")
         row1 = manager.repo.get_job(j1["id"])
         row3 = manager.repo.get_job(j3["id"])
-        assert "secretpw" not in row1["payload_json"]
-        assert fake_payload_key[:13] not in row1["payload_json"]
-        assert "TopSecret99" not in row3["error_message"]
-        assert fake_api_key[:16] not in row3["error_message"]
+        assert "testuser:" not in row1["payload_json"]
+        assert "testpass" not in row1["payload_json"]
+        assert "test-provider-credential" not in row1["payload_json"]
+        assert "testuser:" not in row3["error_message"]
+        assert "testpass" not in row3["error_message"]
+        assert "test-provider-credential" not in row3["error_message"]
+        assert "test-token-value" not in row3["error_message"]
+        assert "[REDACTED_SECRET]" in row3["error_message"]
+        assert "[REDACTED_TOKEN]" in row3["error_message"]
     finally:
         release.set()
         manager.shutdown(wait=True)
@@ -441,19 +444,21 @@ def test_startup_recovers_stale_queued_and_running_jobs_and_prose_error_preserve
         assert r_row["error_message"] == "Interrupted by server restart"
 
     manager = JobManager(db=db, max_workers=1, max_queued=4)
-    prose_url = "".join(["http://svc:", "topsecret", "@host:11434/api?token=abc"])
     try:
         j = manager.submit(
             job_type="prose-url-err",
             created_by=user["id"],
             fn=lambda ctx: (_ for _ in ()).throw(
-                RuntimeError(f"Timeout reaching {prose_url}, retrying")
+                RuntimeError(
+                    "Timeout reaching http://testuser:testpass@host:11434/api?token=abc, retrying"
+                )
             ),
         )
         _wait_until(lambda: (manager.repo.get_job(j["id"]) or {}).get("status") == "failed")
         row = manager.repo.get_job(j["id"])
         assert row is not None
-        assert "topsecret" not in row["error_message"]
+        assert "testuser" not in row["error_message"]
+        assert "testpass" not in row["error_message"]
         assert "token=abc" not in row["error_message"]
         assert "Timeout reaching" in row["error_message"]
         assert "http://host:11434, retrying" in row["error_message"]

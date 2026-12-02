@@ -309,14 +309,14 @@ def test_observability_routes_reject_revoked_expired_and_token_version_invalidat
 
 
 def test_health_components_preserves_seven_components_warnings_and_force_refresh(tmp_path):
-    prom_url = "".join(["http://svc:", "topsecret", "@prom.local:9091"])
+    prom_url = "http://testuser:testpass@prom.local:9091"
     settings = _dev_settings(
         tmp_path,
         metrics_server_url="http://127.0.0.1:9090",
         prometheus_url=prom_url,
         grafana_url="http://127.0.0.1:3000",
         dashboard_grafana_public_url="https://grafana.example.com/d/devops",
-        google_api_key=SecretStr("test-configured-gemini-key"),
+        google_api_key=SecretStr("test-provider-credential"),
     )
     app = create_app(settings)
 
@@ -411,7 +411,8 @@ def test_health_components_preserves_seven_components_warnings_and_force_refresh
             assert body["overall_status"] == "degraded"
             assert body["target_duplication_warning"] is not None
             assert body["grafana_public_url"] == "https://grafana.example.com"
-            assert "topsecret" not in json.dumps(body)
+            assert "testuser" not in json.dumps(body)
+            assert "testpass" not in json.dumps(body)
             assert "StrongPassw0rd" not in json.dumps(body)
 
 

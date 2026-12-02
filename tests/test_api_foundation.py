@@ -96,7 +96,9 @@ def test_cors_allowlist_and_production_openapi_disabled(tmp_path):
 def test_error_mapping_and_secret_scrubbing(tmp_path):
     app = create_app(_dev_settings(tmp_path))
 
-    fake_api_key = "".join(["AIzaSy", "SecretLeak", "12345678901234567890"])
+    test_credential = "test-provider-credential"
+    test_bearer_token = "test-token-value"
+    test_unhandled_secret = "test-secret-value"
 
     @app.get("/_test/err/{kind}")
     def _raise_err(kind: str):
@@ -109,10 +111,13 @@ def test_error_mapping_and_secret_scrubbing(tmp_path):
         if kind == "lock":
             raise RepositoryLockError("locked")
         if kind == "llm":
-            raise LLMProviderError(fake_api_key, provider="gemini")
+            raise LLMProviderError(
+                "Upstream auth failed api_key=test-provider-credential Bearer test-token-value",
+                provider="gemini",
+            )
         if kind == "api":
             raise APIHTTPError(status_code=418, code="TEAPOT", message="teapot")
-        raise RuntimeError(f"boom traceback {fake_api_key}")
+        raise RuntimeError("boom traceback secret=test-secret-value")
 
     with TestClient(app, raise_server_exceptions=False) as client:
         cases = [
@@ -131,26 +136,25 @@ def test_error_mapping_and_secret_scrubbing(tmp_path):
 
         llm_res = client.get("/_test/err/llm")
         assert llm_res.status_code == 502
-        assert fake_api_key[:16] not in llm_res.text
-        assert "[REDACTED_API_KEY]" in llm_res.json()["error"]["message"]
+        assert test_credential not in llm_res.text
+        assert test_bearer_token not in llm_res.text
+        assert "[REDACTED_SECRET]" in llm_res.json()["error"]["message"]
+        assert "[REDACTED_TOKEN]" in llm_res.json()["error"]["message"]
 
         unhandled_res = client.get("/_test/err/unhandled")
         assert unhandled_res.status_code == 500
         assert unhandled_res.json()["error"]["message"] == "Internal Server Error"
-        assert fake_api_key[:16] not in unhandled_res.text
+        assert test_unhandled_secret not in unhandled_res.text
         assert "Traceback" not in unhandled_res.text
 
 
 def test_prose_error_message_with_embedded_url_preserves_context(tmp_path):
     app = create_app(_dev_settings(tmp_path))
-    fake_ollama_url = "".join(
-        ["http://user:", "secretpass", "@ollama.internal:11434/api?token=abc"]
-    )
 
     @app.get("/_test/prose-url-err")
     def _raise_prose():
         raise LLMProviderError(
-            f"Timeout reaching {fake_ollama_url}, retrying",
+            "Timeout reaching http://testuser:testpass@ollama.internal:11434/api?token=abc, retrying",
             provider="ollama",
         )
 
@@ -158,7 +162,8 @@ def test_prose_error_message_with_embedded_url_preserves_context(tmp_path):
         res = client.get("/_test/prose-url-err")
         assert res.status_code == 502
         msg = res.json()["error"]["message"]
-        assert "secretpass" not in msg
+        assert "testuser" not in msg
+        assert "testpass" not in msg
         assert "token=abc" not in msg
         assert "Timeout reaching" in msg
         assert "http://ollama.internal:11434, retrying" in msg

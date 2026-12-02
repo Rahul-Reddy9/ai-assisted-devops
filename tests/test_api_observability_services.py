@@ -330,7 +330,7 @@ def test_component_health_unconfigured_timeout_isolation_caching_and_no_llm_gene
         if name == "ollama":
             ollama_calls += 1
             slow_release.wait(timeout=2.0)
-            ollama_endpoint = "".join(["http://svc:", "secret99", "@ollama.local:11434"])
+            ollama_endpoint = "http://testuser:testpass@ollama.local:11434"
             return ProviderTelemetry(
                 provider="ollama",
                 is_healthy=False,
@@ -364,7 +364,8 @@ def test_component_health_unconfigured_timeout_isolation_caching_and_no_llm_gene
             # Ollama was slow/blocked -> timed out independently without marking optional deps healthy
             assert by_key["ollama"]["status"] == "unavailable"
             assert snap["overall_status"] == "degraded"
-            assert "secret99" not in json.dumps(snap)
+            assert "testpass" not in json.dumps(snap)
+            assert "testuser:" not in json.dumps(snap)
             assert str(tmp_path) not in json.dumps(snap)
 
             # Subsequent call within TTL must hit cache cleanly without probing Ollama again
@@ -382,7 +383,7 @@ def test_component_health_configured_integrations_and_sqlite_readonly_failure(tm
     with db._connect() as conn:
         conn.execute("DROP TABLE schema_migrations;")
 
-    prom_url = "".join(["http://user:", "pw", "@prom.local:9091"])
+    prom_url = "http://testuser:testpass@prom.local:9091"
     settings = _dev_settings(
         tmp_path,
         dashboard_db_path=str(tmp_path / "broken.db"),
@@ -472,7 +473,7 @@ def test_prometheus_query_validation_duplicate_detection_timeouts_and_redaction(
         unconfigured.query_timeseries("host_cpu", "999d")
 
     # 3. Timeout & secret credential redaction
-    prom_target = "".join(["http://svc:", "topsecret123", "@prom.internal:9091"])
+    prom_target = "http://testuser:testpass@prom.internal:9091"
     cfg = _dev_settings(tmp_path, prometheus_url=prom_target)
     prom = PrometheusQueryService(cfg)
     with patch(
@@ -481,8 +482,8 @@ def test_prometheus_query_validation_duplicate_detection_timeouts_and_redaction(
     ):
         res_err = prom.query_timeseries("host_cpu", "1h")
         assert res_err["available"] is False
-        assert "topsecret123" not in (res_err["unavailable_reason"] or "")
-        assert "svc:" not in (res_err["unavailable_reason"] or "")
+        assert "testpass" not in (res_err["unavailable_reason"] or "")
+        assert "testuser:" not in (res_err["unavailable_reason"] or "")
 
     # 4. Duplicate devops-ai target detection
     dup_payload = {

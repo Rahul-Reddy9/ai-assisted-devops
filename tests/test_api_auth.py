@@ -358,9 +358,9 @@ def test_manual_signed_cookie_checks_signature_before_session_hash(tmp_path):
 def test_health_details_redacts_secrets_and_reports_capabilities(tmp_path):
     from unittest.mock import patch
 
-    ollama_url = "".join(["http://svc:", "topsecret99", "@ollama.internal:11434/api?token=xyz"])
-    gemini_test_key = "test-configured-gemini-secret-value"
-    github_test_token = "test-configured-github-secret-value"
+    ollama_url = "http://testuser:testpass@ollama.internal:11434/api?token=xyz"
+    gemini_test_key = "test-provider-credential"
+    github_test_token = "test-token-value"
     settings = _make_settings(
         tmp_path,
         ollama_host=ollama_url,
@@ -388,7 +388,8 @@ def test_health_details_redacts_secrets_and_reports_capabilities(tmp_path):
             "github_configured": True,
             "prometheus_configured": True,
         }
-        assert "topsecret99" not in details.text
+        assert "testuser" not in details.text
+        assert "testpass" not in details.text
         assert "token=xyz" not in details.text
         assert gemini_test_key not in details.text
         assert github_test_token not in details.text
