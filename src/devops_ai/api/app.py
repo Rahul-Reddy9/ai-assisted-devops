@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 """FastAPI application factory, security middleware, and standardized exception handling."""
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 import time
 from typing import Optional
@@ -50,6 +51,21 @@ from devops_ai.observability.metrics import (
 logger = get_logger("api.app")
 
 _NO_STORE_PREFIXES = ("/api/v1/auth", "/api/v1/jobs", "/api/v1/health/details")
+
+
+def _resolve_route_template(request: Request) -> Optional[str]:
+    """Resolve the full matched route template across flattened and nested FastAPI routers."""
+    fastapi_scope = request.scope.get("fastapi")
+    if isinstance(fastapi_scope, Mapping):
+        effective_ctx = fastapi_scope.get("effective_route_context")
+        effective_path = getattr(effective_ctx, "path", None)
+        if isinstance(effective_path, str) and effective_path:
+            return effective_path
+    matched_route = request.scope.get("route")
+    route_path = getattr(matched_route, "path", None)
+    if isinstance(route_path, str) and route_path:
+        return route_path
+    return None
 
 
 def _error_response(
@@ -179,8 +195,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if track_metrics:
                 elapsed = max(0.0, time.monotonic() - started)
                 API_HTTP_ACTIVE_REQUESTS.dec()
-                matched_route = request.scope.get("route")
-                route_template = getattr(matched_route, "path", None)
+                route_template = _resolve_route_template(request)
                 if route_template and (route_template.rstrip("/") or "/") in excluded_metric_routes:
                     pass
                 else:

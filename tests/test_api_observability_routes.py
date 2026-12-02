@@ -861,3 +861,117 @@ def test_trailing_slash_polling_routes_excluded_from_http_metrics(tmp_path):
             )
             == before_jobs + 1.0
         )
+
+
+def test_prefixed_static_parameterized_and_direct_route_templates_recorded(tmp_path):
+    app = create_app(_dev_settings(tmp_path, prometheus_url=None))
+
+    @app.get("/_test/direct-route")
+    def _direct_route():
+        return {"ok": True}
+
+    before = parse_prometheus_exposition(
+        get_prometheus_exposition(force_refresh=True).decode("utf-8")
+    )
+    before_login = _metric_sample_sum(
+        before,
+        "devops_ai_api_http_requests_total",
+        method="POST",
+        route="/api/v1/auth/login",
+        status_class="2xx",
+    )
+    before_jobs = _metric_sample_sum(
+        before,
+        "devops_ai_api_http_requests_total",
+        method="GET",
+        route="/api/v1/jobs",
+        status_class="2xx",
+    )
+    before_job_detail = _metric_sample_sum(
+        before,
+        "devops_ai_api_http_requests_total",
+        method="GET",
+        route="/api/v1/jobs/{job_id}",
+        status_class="4xx",
+    )
+    before_job_detail_dur = _metric_sample_sum(
+        before,
+        "devops_ai_api_http_request_duration_seconds_count",
+        method="GET",
+        route="/api/v1/jobs/{job_id}",
+    )
+    before_direct = _metric_sample_sum(
+        before,
+        "devops_ai_api_http_requests_total",
+        method="GET",
+        route="/_test/direct-route",
+        status_class="2xx",
+    )
+
+    with TestClient(app) as client:
+        _login_user(client, "rootadmin", "StrongPassw0rd!987")
+        assert client.get("/api/v1/jobs").status_code == 200
+        assert client.get("/api/v1/jobs/nonexistent-job-999").status_code == 404
+        assert client.get("/_test/direct-route").status_code == 200
+
+    expo_text = get_prometheus_exposition(force_refresh=True).decode("utf-8")
+    after = parse_prometheus_exposition(expo_text)
+    assert (
+        _metric_sample_sum(
+            after,
+            "devops_ai_api_http_requests_total",
+            method="POST",
+            route="/api/v1/auth/login",
+            status_class="2xx",
+        )
+        == before_login + 1.0
+    )
+    assert (
+        _metric_sample_sum(
+            after,
+            "devops_ai_api_http_requests_total",
+            method="GET",
+            route="/api/v1/jobs",
+            status_class="2xx",
+        )
+        == before_jobs + 1.0
+    )
+    assert (
+        _metric_sample_sum(
+            after,
+            "devops_ai_api_http_requests_total",
+            method="GET",
+            route="/api/v1/jobs/{job_id}",
+            status_class="4xx",
+        )
+        == before_job_detail + 1.0
+    )
+    assert (
+        _metric_sample_sum(
+            after,
+            "devops_ai_api_http_request_duration_seconds_count",
+            method="GET",
+            route="/api/v1/jobs/{job_id}",
+        )
+        == before_job_detail_dur + 1.0
+    )
+    assert (
+        _metric_sample_sum(
+            after,
+            "devops_ai_api_http_requests_total",
+            method="GET",
+            route="/_test/direct-route",
+            status_class="2xx",
+        )
+        == before_direct + 1.0
+    )
+    # Nested APIRouter routes must retain their /api/v1 prefix and never leak raw IDs
+    assert (
+        _metric_sample_sum(after, "devops_ai_api_http_requests_total", route="/auth/login") == 0.0
+    )
+    assert _metric_sample_sum(after, "devops_ai_api_http_requests_total", route="/jobs") == 0.0
+    assert (
+        _metric_sample_sum(after, "devops_ai_api_http_requests_total", route="/jobs/{job_id}")
+        == 0.0
+    )
+    assert "nonexistent-job-999" not in expo_text
