@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --surface-canvas: #0b1120;
+  --surface-panel: #0f172a;
+  --surface-elevated: #111827;
+  --border-subtle: #1e293b;
+  --accent-primary: #4f46e5;
+  --accent-hover: #6366f1;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--surface-canvas);
+    color: #f1f5f9;
+  }
+
+  :where(a[href], button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid #818cf8;
+    outline-offset: 2px;
+  }
+}
+
+.mobile-nav-dialog::backdrop {
+  background-color: rgb(2 6 23 / 0.78);
+  backdrop-filter: blur(2px);
+}
