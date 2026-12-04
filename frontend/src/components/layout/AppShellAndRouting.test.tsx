@@ -10,6 +10,7 @@ import {
   makeSyntheticMetricsSummary,
   makeSyntheticTimeseries,
 } from "../../test/observabilityFixtures";
+import { makeSyntheticHealthDetails, makeSyntheticJobList } from "../../test/overviewFixtures";
 
 function renderAppAt(initialPath: string) {
   return render(
@@ -46,6 +47,11 @@ function mockAuthenticatedApi(userPayload: {
         new Response(JSON.stringify(makeSyntheticHealthSnapshot()), { status: 200 }),
       );
     }
+    if (input.startsWith("/api/v1/health/details")) {
+      return Promise.resolve(
+        new Response(JSON.stringify(makeSyntheticHealthDetails()), { status: 200 }),
+      );
+    }
     if (input.startsWith("/api/v1/metrics/summary")) {
       return Promise.resolve(
         new Response(JSON.stringify(makeSyntheticMetricsSummary()), { status: 200 }),
@@ -54,6 +60,11 @@ function mockAuthenticatedApi(userPayload: {
     if (input.startsWith("/api/v1/metrics/timeseries")) {
       return Promise.resolve(
         new Response(JSON.stringify(makeSyntheticTimeseries()), { status: 200 }),
+      );
+    }
+    if (input.startsWith("/api/v1/jobs")) {
+      return Promise.resolve(
+        new Response(JSON.stringify(makeSyntheticJobList()), { status: 200 }),
       );
     }
     return Promise.resolve(new Response("Not found", { status: 404 }));

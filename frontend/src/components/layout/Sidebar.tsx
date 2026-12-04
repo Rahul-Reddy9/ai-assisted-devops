@@ -72,7 +72,7 @@ export function Sidebar({
 
       {!collapsed && (
         <div className="border-t border-slate-800 p-3 text-xs text-slate-500">
-          Stage 9.4.2.2 · Observability
+          Stage 9.4.3 · Control Plane
         </div>
       )}
     </aside>

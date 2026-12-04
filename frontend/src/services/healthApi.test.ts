@@ -89,4 +89,12 @@ describe("healthApi", () => {
     await expect(fetchHealthDetails()).rejects.toMatchObject({ status: 401, code: "INVALID_SESSION" });
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
+
+  it("fetchHealthDetails rejects malformed response payloads with INVALID_RESPONSE", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ capabilities: {} }), { status: 200 })),
+    );
+    await expect(fetchHealthDetails()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
 });

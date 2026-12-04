@@ -6,9 +6,10 @@ export const NAV_ROUTES: NavRouteItem[] = [
     label: "Overview",
     shortDescription: "Infrastructure status, readiness posture, and active control plane summary.",
     icon: "overview",
-    stageLabel: "Stage 9.4.2.2",
+    stageLabel: "Stage 9.4.3",
     plannedEndpoints: [
       "GET /api/v1/health/components",
+      "GET /api/v1/health/details",
       "GET /api/v1/metrics/summary",
       "GET /api/v1/jobs",
     ],

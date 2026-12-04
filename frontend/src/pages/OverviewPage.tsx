@@ -1,25 +1,33 @@
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
-import { ComponentHealthSection } from "../components/observability/ComponentHealthSection";
-import { MetricsSummarySection } from "../components/observability/MetricsSummarySection";
+import { ComponentDigestGrid } from "../components/overview/ComponentDigestGrid";
+import { ControlPlaneSummaryStrip } from "../components/overview/ControlPlaneSummaryStrip";
+import { JobsPanel } from "../components/overview/JobsPanel";
 import { Button } from "../components/ui/Button";
-import { Card } from "../components/ui/Card";
 import { PageHeader } from "../components/ui/PageHeader";
-import { useObservabilityData } from "../hooks/useObservabilityData";
+import { useAuth } from "../hooks/useAuth";
+import { useOverviewDashboard } from "../hooks/useOverviewDashboard";
 import { findNavRoute } from "../routes/navigation";
 import { formatTimestampWithDate } from "../utils/formatters";
 
 export function OverviewPage() {
   const meta = findNavRoute("/overview");
+  const { session } = useAuth();
+  const user = session?.user ?? null;
+
   const {
     health,
+    details,
     summary,
     summaryWindow,
     setSummaryWindow,
+    autoRefresh,
+    setAutoRefresh,
     isRefreshing,
     lastRefreshedAt,
     manualRefresh,
-  } = useObservabilityData({ includeTimeseries: false });
+    jobsState,
+  } = useOverviewDashboard({ jobsLimit: 10 });
 
   return (
     <div className="space-y-6">
@@ -33,9 +41,17 @@ export function OverviewPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-xs text-slate-400">
               {lastRefreshedAt
-                ? `Updated ${formatTimestampWithDate(lastRefreshedAt)}`
+                ? `Last updated ${formatTimestampWithDate(lastRefreshedAt)}`
                 : "Loading status…"}
             </span>
+            <Button
+              variant="ghost"
+              aria-pressed={autoRefresh}
+              onClick={() => setAutoRefresh((prev) => !prev)}
+              className="border border-slate-800 text-xs"
+            >
+              {autoRefresh ? "Auto-refresh: 30s" : "Auto-refresh: Off"}
+            </Button>
             <Button
               variant="secondary"
               isLoading={isRefreshing}
@@ -60,32 +76,35 @@ export function OverviewPage() {
         }
       />
 
-      <ComponentHealthSection
-        data={health.data}
-        loading={health.loading}
-        error={health.error}
-        compact
+      <ControlPlaneSummaryStrip
+        health={health}
+        details={details}
+        summary={summary}
+        jobs={jobsState.jobs}
+        summaryWindow={summaryWindow}
+        onSummaryWindowChange={setSummaryWindow}
+        user={user}
       />
 
-      <MetricsSummarySection
-        data={summary.data}
-        window={summaryWindow}
-        onWindowChange={setSummaryWindow}
-        loading={summary.loading}
-        error={summary.error}
-        compact
-      />
+      <ComponentDigestGrid health={health} details={details} />
 
-      <Card className="flex flex-col gap-2 p-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
-        <p>
-          Explore Prometheus range charts, scrape target diagnostics, and engine telemetry on the{" "}
-          <Link to="/observability" className="font-medium text-indigo-300 hover:underline">
-            Observability
-          </Link>{" "}
-          view.
-        </p>
-        <span className="font-mono text-slate-500">Background jobs UI slated for next stage</span>
-      </Card>
+      <JobsPanel
+        jobs={jobsState.jobs}
+        statusFilter={jobsState.statusFilter}
+        onStatusFilterChange={jobsState.setStatusFilter}
+        limit={jobsState.limit}
+        offset={jobsState.offset}
+        onOffsetChange={jobsState.setOffset}
+        selectedJobId={jobsState.selectedJobId}
+        detail={jobsState.detail}
+        onSelectJob={jobsState.selectJob}
+        onClearSelectedJob={jobsState.clearSelectedJob}
+        cancellingJobId={jobsState.cancellingJobId}
+        cancelNotice={jobsState.cancelNotice}
+        cancelError={jobsState.cancelError}
+        onCancelJob={(jobId) => void jobsState.cancelJobById(jobId)}
+        user={user}
+      />
     </div>
   );
 }

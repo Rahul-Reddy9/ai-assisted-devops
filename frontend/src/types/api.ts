@@ -198,3 +198,30 @@ export interface MetricsTimeseriesResponse {
   unavailable_reason: string | null;
   series: TimeseriesSeries[];
 }
+
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export interface JobResponse {
+  id: string;
+  job_type: string;
+  status: JobStatus;
+  cancel_requested: boolean;
+  timeout_seconds: number;
+  queue_deadline_at: string | null;
+  deadline_at: string | null;
+  created_by: string;
+  payload: Record<string, unknown>;
+  result: unknown;
+  error_message: string | null;
+  progress: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface JobListResponse {
+  items: JobResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}

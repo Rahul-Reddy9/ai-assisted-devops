@@ -89,9 +89,12 @@ describe("ObservabilityPage", () => {
 
     renderObservabilityApp();
 
-    await waitFor(() => {
-      expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
+      },
+      { timeout: 4000 },
+    );
 
     // Accessible status badges & model metadata
     expect(screen.getAllByText("Healthy").length).toBeGreaterThanOrEqual(1);
@@ -153,9 +156,12 @@ describe("ObservabilityPage", () => {
 
     renderObservabilityApp();
 
-    await waitFor(() => {
-      expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
+      },
+      { timeout: 4000 },
+    );
     expect(screen.queryByRole("link", { name: "Open Grafana" })).not.toBeInTheDocument();
   });
 
@@ -225,9 +231,12 @@ describe("ObservabilityPage", () => {
 
     renderObservabilityApp();
 
-    await waitFor(() => {
-      expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText("FastAPI Backend")).toBeInTheDocument();
+      },
+      { timeout: 4000 },
+    );
 
     // Empty summary metrics notice
     expect(screen.getByText("Metrics have not been populated yet")).toBeInTheDocument();

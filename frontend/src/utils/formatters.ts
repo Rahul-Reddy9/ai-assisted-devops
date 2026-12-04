@@ -53,6 +53,30 @@ export function formatDurationSeconds(
   return `${seconds.toFixed(3)} s`;
 }
 
+export function formatUptimeSeconds(
+  seconds: number | null | undefined,
+  nullLabel = "Unavailable",
+): string {
+  if (!isFiniteNumber(seconds) || seconds < 0) {
+    return nullLabel;
+  }
+  const total = Math.floor(seconds);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) {
+    return `${days}d ${hours}h`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${secs}s`;
+  }
+  return `${secs}s`;
+}
+
 export function formatBytes(
   bytes: number | null | undefined,
   nullLabel = "Unavailable",
