@@ -8,7 +8,12 @@ import time
 from typing import Any, Dict, Tuple
 from devops_ai import __version__
 from devops_ai.core.config import get_settings
-from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_credentials
+from devops_ai.core.logging import (
+    _scrub_secrets,
+    get_logger,
+    is_placeholder_api_key,
+    redact_url_credentials,
+)
 
 logger = get_logger("observability.health")
 
@@ -83,7 +88,8 @@ def evaluate_readiness() -> Tuple[int, Dict[str, Any]]:
         settings = get_settings()
         prov_name = settings.default_llm_provider
         if prov_name == "gemini":
-            has_key = bool(settings.google_api_key and settings.google_api_key.get_secret_value())
+            raw_key = settings.google_api_key.get_secret_value() if settings.google_api_key else ""
+            has_key = bool(raw_key and not is_placeholder_api_key(raw_key))
             if not has_key:
                 is_degraded = True
                 checks["provider"] = {

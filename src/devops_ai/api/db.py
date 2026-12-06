@@ -705,14 +705,29 @@ class JobRepository:
         return self.db.write(_op)
 
     def expire_queued(self, job_id: str, finished_at: str) -> bool:
+        """Expire a queued job while honoring any already-accepted cooperative cancellation."""
+
         def _op(conn: sqlite3.Connection) -> bool:
+            cur_cancel = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled',
+                    error_message = 'Job cancelled before execution',
+                    finished_at = ?
+                WHERE id = ? AND status = 'queued' AND cancel_requested = 1;
+                """,
+                (finished_at, job_id),
+            )
+            if cur_cancel.rowcount == 1:
+                return True
+
             cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'failed',
                     error_message = 'Job expired in queue before execution',
                     finished_at = ?
-                WHERE id = ? AND status = 'queued';
+                WHERE id = ? AND status = 'queued' AND cancel_requested = 0;
                 """,
                 (finished_at, job_id),
             )
@@ -744,7 +759,7 @@ class JobRepository:
                 """
                 UPDATE jobs
                 SET cancel_requested = 1
-                WHERE id = ? AND status = 'running';
+                WHERE id = ? AND status IN ('queued', 'running');
                 """,
                 (job_id,),
             )
@@ -801,6 +816,7 @@ class JobRepository:
         result_json: Optional[str],
         error_message: Optional[str],
         finished_at: str,
+        cancelled: bool = False,
     ) -> Tuple[Optional[str], bool]:
         """Finalize a still-running job without ever overwriting already-terminal states."""
 
@@ -815,7 +831,7 @@ class JobRepository:
             if current_status != "running":
                 return current_status, False
 
-            if int(row["cancel_requested"]) == 1:
+            if int(row["cancel_requested"]) == 1 or cancelled:
                 cur = conn.execute(
                     """
                     UPDATE jobs

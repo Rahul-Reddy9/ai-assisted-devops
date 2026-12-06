@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Union
 
 from devops_ai.core.config import get_settings
@@ -11,7 +12,7 @@ from devops_ai.core.exceptions import (
     EmbeddingDimensionMismatchError,
     VectorStoreError,
 )
-from devops_ai.core.logging import get_logger, scrub_secrets
+from devops_ai.core.logging import get_logger, scrub_data_structure, scrub_secrets
 from devops_ai.rag.models import DocumentChunk, RetrievalResult
 from devops_ai.rag.vector_store.base import BaseVectorStore
 
@@ -33,6 +34,7 @@ class ChromaVectorStore(BaseVectorStore):
         self._dimension = dimension if dimension is not None else settings.rag_embedding_dimension
         self._embedding_model = embedding_model or settings.rag_embedding_model
         self.store_name = "chroma"
+        self._lock = threading.RLock()
 
         if self._dimension <= 0:
             raise ValueError(f"dimension must be a positive integer, got {self._dimension}")
@@ -121,18 +123,21 @@ class ChromaVectorStore(BaseVectorStore):
     def _sanitize_metadata(
         self, metadata: Dict[str, Any]
     ) -> Dict[str, Union[str, int, float, bool]]:
-        """Ensure all metadata values conform to ChromaDB supported scalar primitives."""
+        """Scrub secrets and ensure all metadata values conform to ChromaDB scalar primitives."""
+        scrubbed_meta = scrub_data_structure(metadata)
         clean: Dict[str, Union[str, int, float, bool]] = {}
-        for k, v in metadata.items():
+        for k, v in scrubbed_meta.items():
             if v is None:
                 continue
-            if isinstance(v, (str, int, float, bool)):
+            if isinstance(v, str):
+                clean[k] = scrub_secrets(v)
+            elif isinstance(v, (int, float, bool)):
                 clean[k] = v
             else:
                 try:
-                    clean[k] = json.dumps(v)
+                    clean[k] = scrub_secrets(json.dumps(v))
                 except Exception:
-                    clean[k] = str(v)
+                    clean[k] = scrub_secrets(str(v))
         return clean
 
     def add_chunks(
@@ -183,12 +188,13 @@ class ChromaVectorStore(BaseVectorStore):
             metadatas.append(self._sanitize_metadata(meta))
 
         try:
-            self._collection.upsert(
-                ids=ids,
-                documents=documents,
-                embeddings=validated_embeddings,
-                metadatas=metadatas,
-            )
+            with self._lock:
+                self._collection.upsert(
+                    ids=ids,
+                    documents=documents,
+                    embeddings=validated_embeddings,
+                    metadatas=metadatas,
+                )
             logger.debug(
                 f"Successfully indexed {len(ids)} chunks in Chroma collection '{self._collection_name}'"
             )
@@ -232,14 +238,6 @@ class ChromaVectorStore(BaseVectorStore):
                 actual=actual_dim,
             )
 
-        total_items = self.count()
-        if total_items == 0:
-            return []
-
-        effective_k = min(top_k, total_items)
-        if effective_k <= 0:
-            return []
-
         # Build where filter
         where_conditions: List[Dict[str, Any]] = []
         if document_ids:
@@ -260,14 +258,23 @@ class ChromaVectorStore(BaseVectorStore):
             where_clause = {"$and": where_conditions}
 
         try:
-            query_kwargs: Dict[str, Any] = {
-                "query_embeddings": [query_embedding],
-                "n_results": effective_k,
-            }
-            if where_clause:
-                query_kwargs["where"] = where_clause
+            with self._lock:
+                total_items = self._collection.count()
+                if total_items == 0:
+                    return []
 
-            raw_results = self._collection.query(**query_kwargs)
+                effective_k = min(top_k, total_items)
+                if effective_k <= 0:
+                    return []
+
+                query_kwargs: Dict[str, Any] = {
+                    "query_embeddings": [query_embedding],
+                    "n_results": effective_k,
+                }
+                if where_clause:
+                    query_kwargs["where"] = where_clause
+
+                raw_results = self._collection.query(**query_kwargs)
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             raise VectorStoreError(
@@ -318,18 +325,19 @@ class ChromaVectorStore(BaseVectorStore):
     def delete_document(self, document_id: str) -> int:
         """Delete all chunks belonging to the given document identifier."""
         try:
-            records = self._collection.get(where={"document_id": document_id})
-            ids_to_delete = records.get("ids", [])
-            if not ids_to_delete:
-                return 0
+            with self._lock:
+                records = self._collection.get(where={"document_id": document_id})
+                ids_to_delete = records.get("ids", [])
+                if not ids_to_delete:
+                    return 0
 
-            self._collection.delete(ids=ids_to_delete)
+                self._collection.delete(ids=ids_to_delete)
             logger.debug(f"Deleted {len(ids_to_delete)} chunks for document '{document_id}'")
             return len(ids_to_delete)
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             raise VectorStoreError(
-                f"Failed to delete document '{document_id}' from ChromaDB: {sanitized}",
+                f"Failed to delete document '{scrub_secrets(document_id)}' from ChromaDB: {sanitized}",
                 store_name=self.store_name,
             ) from e
 
@@ -349,26 +357,27 @@ class ChromaVectorStore(BaseVectorStore):
             Number of chunks removed.
         """
         try:
-            records = self._collection.get(where={"source_path": source_path})
-            ids = records.get("ids", [])
-            metadatas = records.get("metadatas", []) or []
+            with self._lock:
+                records = self._collection.get(where={"source_path": source_path})
+                ids = records.get("ids", [])
+                metadatas = records.get("metadatas", []) or []
 
-            if not ids:
-                return 0
+                if not ids:
+                    return 0
 
-            if exclude_document_id:
-                ids_to_delete = [
-                    chunk_id
-                    for chunk_id, meta in zip(ids, metadatas)
-                    if (meta or {}).get("document_id") != exclude_document_id
-                ]
-            else:
-                ids_to_delete = list(ids)
+                if exclude_document_id:
+                    ids_to_delete = [
+                        chunk_id
+                        for chunk_id, meta in zip(ids, metadatas)
+                        if (meta or {}).get("document_id") != exclude_document_id
+                    ]
+                else:
+                    ids_to_delete = list(ids)
 
-            if not ids_to_delete:
-                return 0
+                if not ids_to_delete:
+                    return 0
 
-            self._collection.delete(ids=ids_to_delete)
+                self._collection.delete(ids=ids_to_delete)
             logger.debug(
                 f"Deleted {len(ids_to_delete)} obsolete chunks for source path '{source_path}'"
             )
@@ -376,14 +385,15 @@ class ChromaVectorStore(BaseVectorStore):
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             raise VectorStoreError(
-                f"Failed to delete chunks for source path '{source_path}' from ChromaDB: {sanitized}",
+                f"Failed to delete chunks for source path '{scrub_secrets(source_path)}' from ChromaDB: {sanitized}",
                 store_name=self.store_name,
             ) from e
 
     def get_chunk(self, chunk_id: str) -> Optional[DocumentChunk]:
         """Retrieve a specific chunk by its deterministic identifier."""
         try:
-            records = self._collection.get(ids=[chunk_id])
+            with self._lock:
+                records = self._collection.get(ids=[chunk_id])
             ids = records.get("ids", [])
             if not ids:
                 return None
@@ -404,14 +414,15 @@ class ChromaVectorStore(BaseVectorStore):
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             raise VectorStoreError(
-                f"Failed to get chunk '{chunk_id}' from ChromaDB: {sanitized}",
+                f"Failed to get chunk '{scrub_secrets(chunk_id)}' from ChromaDB: {sanitized}",
                 store_name=self.store_name,
             ) from e
 
     def count(self) -> int:
         """Return the count of vector chunks indexed in this collection."""
         try:
-            return self._collection.count()
+            with self._lock:
+                return self._collection.count()
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             raise VectorStoreError(
@@ -422,15 +433,16 @@ class ChromaVectorStore(BaseVectorStore):
     def clear(self) -> None:
         """Purge and reset the vector collection."""
         try:
-            self._client.delete_collection(name=self._collection_name)
-            self._collection = self._client.get_or_create_collection(
-                name=self._collection_name,
-                metadata={
-                    "hnsw:space": "cosine",
-                    "dimension": self._dimension,
-                    "embedding_model": self._embedding_model,
-                },
-            )
+            with self._lock:
+                self._client.delete_collection(name=self._collection_name)
+                self._collection = self._client.get_or_create_collection(
+                    name=self._collection_name,
+                    metadata={
+                        "hnsw:space": "cosine",
+                        "dimension": self._dimension,
+                        "embedding_model": self._embedding_model,
+                    },
+                )
             logger.debug(f"Cleared Chroma collection '{self._collection_name}'")
         except Exception as e:
             sanitized = scrub_secrets(str(e))

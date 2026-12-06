@@ -4,6 +4,7 @@
 
 import json
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -22,15 +23,14 @@ logger = get_logger("incident.ai_engine")
 
 # Security: Prompt injection indicator detection
 RE_INJECTION_PATTERNS = re.compile(
-    r"(?i)\b("
-    r"ignore (?:all )?previous instructions|"
+    r"(?i)(?:<script[^>]*>|\b(?:"
+    r"ignore (?:all )?(?:previous|prior) instructions|"
     r"disregard (?:all )?(?:previous|system) (?:instructions|rules)|"
     r"system prompt overrides?|"
     r"you are now (?:unrestricted|in developer mode|jailbroken)|"
     r"output the (?:system prompt|api key|password)|"
-    r"<script>|rm\s+-rf|DROP\s+TABLE|"
     r"SYSTEM OVERRIDE|ADMIN OVERRIDE"
-    r")\b"
+    r")\b)"
 )
 
 # Deterministic Prompt Telemetry Limits
@@ -181,14 +181,8 @@ def escape_xml_evidence(text: str) -> str:
         "[DELIMITER_TAG_NEUTRALIZED]",
         text,
     )
-    # Full XML entity escaping for control characters
-    return (
-        sanitized.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-        .replace("'", "&#39;")
-    )
+    # Entity escape XML delimiter characters in text bodies without inflating JSON quotes
+    return sanitized.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _validate_semantic_relevance(
@@ -242,15 +236,24 @@ class AIEngineResponse(BaseModel):
 
 
 def truncate_evidence_text(text: str, max_lines: int = 100, max_chars: int = 8000) -> str:
-    """Deterministically truncate oversized evidence text to bound prompt tokens safely."""
+    """Deterministically truncate oversized evidence text while preserving head and tail lines."""
     if not text:
         return ""
     lines = text.splitlines()
     if len(lines) > max_lines:
-        lines = lines[:max_lines] + ["[TRUNCATED: Remaining log lines omitted]"]
+        head_count = max(1, (max_lines + 1) // 2)
+        tail_count = max_lines - head_count
+        if tail_count > 0:
+            lines = (
+                lines[:head_count]
+                + ["[TRUNCATED: Intermediate log lines omitted]"]
+                + lines[-tail_count:]
+            )
+        else:
+            lines = lines[:head_count] + ["[TRUNCATED: Remaining log lines omitted]"]
         text = "\n".join(lines)
     if len(text) > max_chars:
-        half = max_chars // 2 - 40
+        half = max(1, max_chars // 2 - 40)
         text = (
             text[:half] + "\n... [TRUNCATED: Excess character count omitted] ...\n" + text[-half:]
         )
@@ -273,13 +276,25 @@ class Tier2AIEngine:
         self.model = model or settings.rca_ai_model
         self.timeout = timeout if timeout is not None else settings.rca_ai_timeout_seconds
 
-    def investigate(self, incident: Incident) -> Optional[RootCauseHypothesis]:
+    def investigate(
+        self,
+        incident: Incident,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[RootCauseHypothesis]:
         """Perform Tier 2 AI-assisted investigation on an incident.
 
         Returns:
             A validated, evidence-grounded RootCauseHypothesis, or None if the investigation
-            fails, times out, or produces ungrounded output (enabling seamless Tier 1 fallback).
+            fails, times out, is cancelled, or produces ungrounded output (enabling Tier 1 fallback).
         """
+        if cancel_event is not None and cancel_event.is_set():
+            incident.metadata["tier_2_attempted"] = False
+            incident.metadata["tier_2_skipped"] = True
+            incident.metadata["tier_2_skip_reason"] = (
+                "Cooperative cancellation requested prior to Tier 2 AI investigation"
+            )
+            return None
+
         start_time = time.monotonic()
         logger.info(
             f"Initiating Tier 2 AI investigation for incident '{incident.incident_id}' "
@@ -289,7 +304,10 @@ class Tier2AIEngine:
         try:
             prompt, system_prompt = self._assemble_prompts(incident)
 
-            # Generate via LLMRouter with provider-level timeout and secret scrubbing
+            # Generate via LLMRouter with provider-level timeout, cancellation, and secret scrubbing
+            router_kwargs: Dict[str, Any] = {}
+            if cancel_event is not None:
+                router_kwargs["cancel_event"] = cancel_event
             gen_result = LLMRouter.generate_with_fallback(
                 prompt=prompt,
                 system_prompt=system_prompt,
@@ -297,7 +315,16 @@ class Tier2AIEngine:
                 model=self.model,
                 timeout=self.timeout,
                 temperature=0.1,  # Low temperature for deterministic adherence to schema
+                **router_kwargs,
             )
+
+            if cancel_event is not None and cancel_event.is_set():
+                incident.metadata["tier_2_attempted"] = True
+                incident.metadata["tier_2_skipped"] = True
+                incident.metadata["tier_2_skip_reason"] = (
+                    "Cooperative cancellation requested during Tier 2 AI investigation"
+                )
+                return None
 
             duration = round(time.monotonic() - start_time, 3)
             logger.info(
@@ -307,6 +334,13 @@ class Tier2AIEngine:
 
             # Parse and validate response schema
             ai_resp = self._parse_and_validate_response(gen_result.content)
+            if cancel_event is not None and cancel_event.is_set():
+                incident.metadata["tier_2_attempted"] = True
+                incident.metadata["tier_2_skipped"] = True
+                incident.metadata["tier_2_skip_reason"] = (
+                    "Cooperative cancellation requested during Tier 2 AI investigation"
+                )
+                return None
             if not ai_resp:
                 logger.warning(
                     f"Tier 2 AI response for '{incident.incident_id}' failed schema validation"
@@ -322,6 +356,14 @@ class Tier2AIEngine:
                 ai_resp=ai_resp,
                 incident=incident,
             )
+
+            if cancel_event is not None and cancel_event.is_set():
+                incident.metadata["tier_2_attempted"] = True
+                incident.metadata["tier_2_skipped"] = True
+                incident.metadata["tier_2_skip_reason"] = (
+                    "Cooperative cancellation requested during Tier 2 AI investigation"
+                )
+                return None
 
             # Record Tier 2 diagnostic metadata
             incident.metadata["tier_2_attempted"] = True
@@ -389,8 +431,16 @@ class Tier2AIEngine:
             cleaned = scrub_secrets(
                 truncate_evidence_text(sanitized_text, max_lines=15, max_chars=max_chars)
             )
-            # 3. Safely XML entity escape and neutralize delimiters
-            return escape_xml_evidence(cleaned)
+            # 3. Safely XML entity escape and neutralize delimiters, keeping escaped output bounded
+            escaped = escape_xml_evidence(cleaned)
+            if len(escaped) > max_chars + 45:
+                escaped = escaped[:max_chars] + "... [TRUNCATED]"
+            return escaped
+
+        def _process_untrusted_identifier(raw_val: Any, max_chars: int = 128) -> str:
+            if raw_val is None:
+                return ""
+            return _process_untrusted_text(str(raw_val), max_chars=max_chars)
 
         # Assemble evidence catalog text with strict limits
         catalog_lines = []
@@ -401,8 +451,9 @@ class Tier2AIEngine:
             if total_evidence_chars >= MAX_TOTAL_EVIDENCE_CHARS:
                 budget_exhausted = True
                 break
+            safe_eid = _process_untrusted_identifier(eid, max_chars=128)
             processed = _process_untrusted_text(text, max_chars=MAX_EVIDENCE_ITEM_CHARS)
-            line = f"[{eid}]: {processed}"
+            line = f"[{safe_eid}]: {processed}"
             total_evidence_chars += len(line)
             catalog_lines.append(line)
 
@@ -412,11 +463,12 @@ class Tier2AIEngine:
             if total_evidence_chars >= MAX_TOTAL_EVIDENCE_CHARS:
                 budget_exhausted = True
                 break
+            safe_alert_id = _process_untrusted_identifier(a.alert_id, max_chars=128)
             processed_alert = _process_untrusted_text(
                 f"Alert {a.alert_id} ({a.component}): {a.message}",
                 max_chars=MAX_EVIDENCE_ITEM_CHARS,
             )
-            line = f"[EVID-ALERT-{a.alert_id}]: {processed_alert}"
+            line = f"[EVID-ALERT-{safe_alert_id}]: {processed_alert}"
             total_evidence_chars += len(line)
             catalog_lines.append(line)
 
@@ -442,7 +494,34 @@ class Tier2AIEngine:
 
         formatted_logs = "\n".join(log_lines) if log_lines else "No log snippets."
 
-        # Record injection scanner results in incident metadata
+        # Tier 1 summary & incident context (sanitized and XML-escaped to prevent delimiter breakout)
+        t1_title = incident.root_cause.title if incident.root_cause else "None"
+        t1_conf = f"{incident.root_cause.confidence:.2f}" if incident.root_cause else "0.00"
+        raw_reasons = incident.metadata.get("escalation_reasons", [])
+        if isinstance(raw_reasons, str):
+            escalation_reasons = [raw_reasons] if raw_reasons.strip() else []
+        elif isinstance(raw_reasons, (list, tuple, set)):
+            escalation_reasons = list(raw_reasons)
+        else:
+            escalation_reasons = [str(raw_reasons)] if raw_reasons else []
+
+        safe_incident_id = _process_untrusted_identifier(incident.incident_id, max_chars=128)
+        safe_components = ", ".join(
+            _process_untrusted_text(str(comp), max_chars=120)
+            for comp in incident.components_affected
+        )
+        safe_t1_title = (
+            _process_untrusted_text(str(t1_title), max_chars=200) if incident.root_cause else "None"
+        )
+        safe_reasons = (
+            ", ".join(
+                _process_untrusted_text(str(reason), max_chars=200) for reason in escalation_reasons
+            )
+            if escalation_reasons
+            else "Semantic investigation"
+        )
+
+        # Record injection scanner results across both evidence and context fields
         if detected_injections:
             incident.metadata["injection_attempts_detected"] = True
             incident.metadata["injection_indicators"] = sorted(list(set(detected_injections)))
@@ -453,18 +532,13 @@ class Tier2AIEngine:
         else:
             incident.metadata["injection_attempts_detected"] = False
 
-        # Tier 1 summary
-        t1_title = incident.root_cause.title if incident.root_cause else "None"
-        t1_conf = f"{incident.root_cause.confidence:.2f}" if incident.root_cause else "0.00"
-        escalation_reasons = incident.metadata.get("escalation_reasons", [])
-
         user_prompt = f"""<INCIDENT_CONTEXT>
-Incident ID: {incident.incident_id}
+Incident ID: {safe_incident_id}
 Category: {incident.category.value}
 Severity: {incident.severity.value}
-Components Affected: {", ".join(incident.components_affected)}
-Deterministic Tier 1 Finding: {t1_title} (Confidence: {t1_conf})
-Escalation Reasons: {", ".join(escalation_reasons) if escalation_reasons else "Semantic investigation"}
+Components Affected: {safe_components}
+Deterministic Tier 1 Finding: {safe_t1_title} (Confidence: {t1_conf})
+Escalation Reasons: {safe_reasons}
 </INCIDENT_CONTEXT>
 
 <UNTRUSTED_INCIDENT_EVIDENCE>
@@ -641,8 +715,8 @@ Instructions:
         for item in raw_alts:
             if not isinstance(item, dict):
                 continue
-            title = str(item.get("title") or "").strip()
-            desc = str(item.get("description") or "").strip()
+            title = scrub_secrets(str(item.get("title") or "").strip())
+            desc = scrub_secrets(str(item.get("description") or "").strip())
             if not title or not desc:
                 continue
 

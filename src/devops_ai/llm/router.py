@@ -3,11 +3,11 @@
 """LLM Router and factory for selecting and managing providers."""
 
 from dataclasses import dataclass
-import re
+import threading
 from typing import Any, Optional
 from devops_ai.core.config import get_settings
-from devops_ai.core.exceptions import ConfigurationError, LLMProviderError
-from devops_ai.core.logging import get_logger
+from devops_ai.core.exceptions import ConfigurationError, DevOpsAIError, LLMProviderError
+from devops_ai.core.logging import get_logger, redact_configured_secrets
 from devops_ai.llm.base import BaseLLMProvider
 from devops_ai.llm.gemini_provider import GeminiProvider
 from devops_ai.llm.ollama_provider import OllamaProvider
@@ -31,17 +31,7 @@ class LLMRouter:
     @staticmethod
     def _sanitize_secret(message: str) -> str:
         """Best-effort redaction of API keys or tokens from exception strings."""
-        try:
-            settings = get_settings()
-            sanitized = message
-            if settings.google_api_key:
-                raw = settings.google_api_key.get_secret_value()
-                if raw and raw in sanitized:
-                    sanitized = sanitized.replace(raw, "[REDACTED_API_KEY]")
-            sanitized = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", sanitized)
-            return sanitized
-        except Exception:
-            return re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", message)
+        return redact_configured_secrets(message, settings_getter=get_settings)
 
     @staticmethod
     def get_provider(
@@ -72,18 +62,31 @@ class LLMRouter:
         timeout: Optional[float] = None,
         allow_fallback: Optional[bool] = None,
         temperature: float = 0.2,
+        cancel_event: Optional[threading.Event] = None,
         **kwargs: Any,
     ) -> GenerationResult:
         settings = get_settings()
         primary_name = (provider_name or settings.default_llm_provider).lower().strip()
         do_fallback = allow_fallback if allow_fallback is not None else settings.enable_llm_fallback
 
-        primary_provider = LLMRouter.get_provider(
-            provider_name=primary_name,
-            model=model,
-            host=host,
-            timeout=timeout,
-        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise LLMProviderError(
+                "LLM generation cancelled prior to primary request.", provider=primary_name
+            )
+
+        # Resolve and validate provider configuration fail-fast so invalid inputs (host/model/provider/timeout)
+        # are never silently masked by fallback routing.
+        try:
+            primary_provider = LLMRouter.get_provider(
+                provider_name=primary_name,
+                model=model,
+                host=host,
+                timeout=timeout,
+            )
+        except ValueError as cfg_val_err:
+            raise ValueError(LLMRouter._sanitize_secret(str(cfg_val_err))) from None
+        except ConfigurationError as cfg_err:
+            raise ConfigurationError(LLMRouter._sanitize_secret(cfg_err.message)) from None
 
         try:
             content = primary_provider.generate(
@@ -99,10 +102,23 @@ class LLMRouter:
                 fallback_used=False,
             )
         except Exception as primary_err:
-            sanitized_primary_msg = LLMRouter._sanitize_secret(str(primary_err))
+            raw_primary = (
+                primary_err.message if isinstance(primary_err, DevOpsAIError) else str(primary_err)
+            )
+            sanitized_primary_msg = LLMRouter._sanitize_secret(raw_primary)
             if not do_fallback:
                 logger.error(f"Primary provider '{primary_name}' failed: {sanitized_primary_msg}")
+                if isinstance(primary_err, ValueError):
+                    raise ValueError(sanitized_primary_msg) from None
+                if isinstance(primary_err, ConfigurationError):
+                    raise ConfigurationError(sanitized_primary_msg) from None
                 raise LLMProviderError(sanitized_primary_msg, provider=primary_name) from None
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise LLMProviderError(
+                    f"Primary provider '{primary_name}' failed ({sanitized_primary_msg}) and generation was cancelled prior to fallback.",
+                    provider=primary_name,
+                ) from None
 
             alternate_name = "gemini" if primary_name == "ollama" else "ollama"
             logger.warning(
@@ -131,7 +147,8 @@ class LLMRouter:
                     fallback_used=True,
                 )
             except Exception as alt_err:
-                sanitized_alt_msg = LLMRouter._sanitize_secret(str(alt_err))
+                raw_alt = alt_err.message if isinstance(alt_err, DevOpsAIError) else str(alt_err)
+                sanitized_alt_msg = LLMRouter._sanitize_secret(raw_alt)
                 raise LLMProviderError(
                     f"Primary provider '{primary_name}' failed ({sanitized_primary_msg}) "
                     f"and fallback provider '{alternate_name}' also failed ({sanitized_alt_msg}).",

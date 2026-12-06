@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Union
 from devops_ai.core.exceptions import ObservabilityError
-from devops_ai.core.logging import _scrub_secrets, get_logger
+from devops_ai.core.logging import _scrub_secrets, get_logger, scrub_data_structure
 
 logger = get_logger("observability.parser")
 
@@ -73,16 +73,19 @@ class LogParser:
                         else datetime.datetime.now(datetime.timezone.utc)
                     )
                     sanitized_msg = _scrub_secrets(str(msg_raw))
+                    scrubbed_context = scrub_data_structure(
+                        {
+                            k: v
+                            for k, v in data.items()
+                            if k not in ("timestamp", "level", "message")
+                        }
+                    )
                     return LogEntry(
                         timestamp=parsed_ts,
                         level=str(lvl_raw).upper(),
                         message=sanitized_msg,
-                        raw=stripped,
-                        context={
-                            k: v
-                            for k, v in data.items()
-                            if k not in ("timestamp", "level", "message")
-                        },
+                        raw=_scrub_secrets(stripped),
+                        context=scrubbed_context,
                     )
             except (json.JSONDecodeError, ValueError):
                 pass
@@ -97,7 +100,7 @@ class LogParser:
                     timestamp=parsed_ts,
                     level=lvl.upper(),
                     message=_scrub_secrets(msg),
-                    raw=stripped,
+                    raw=_scrub_secrets(stripped),
                 )
 
         # 3. Attempt ISO Bracket regex parsing
@@ -110,11 +113,11 @@ class LogParser:
                     timestamp=parsed_ts,
                     level=lvl.upper(),
                     message=_scrub_secrets(msg),
-                    raw=stripped,
+                    raw=_scrub_secrets(stripped),
                 )
 
-        # 4. Fallback: unparseable line treated as raw INFO entry
-        logger.debug(f"Unmatched log line format: {stripped[:60]}...")
+        # 4. Fallback: unparseable line treated as raw INFO entry (scrub before slicing)
+        logger.debug(f"Unmatched log line format: {_scrub_secrets(stripped)[:60]}...")
         return None
 
     def parse_stream(self, stream: Iterable[str]) -> List[LogEntry]:

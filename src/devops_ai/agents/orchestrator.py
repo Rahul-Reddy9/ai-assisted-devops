@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 """Agent orchestrator for registering, routing, and coordinating multi-agent workflows."""
 
+import threading
 from typing import Dict, List, Optional
 
 from devops_ai.agents.base import BaseAgent
@@ -23,6 +24,7 @@ class AgentOrchestrator:
 
     def __init__(self) -> None:
         self._agents: Dict[str, BaseAgent] = {}
+        self._lock = threading.RLock()
         self.logger = get_logger("agents.orchestrator")
 
     def register_agent(self, agent: BaseAgent) -> None:
@@ -30,16 +32,23 @@ class AgentOrchestrator:
         if not isinstance(agent, BaseAgent):
             raise TypeError(f"Expected BaseAgent instance, got {type(agent).__name__}")
 
-        # Initialize agent if in IDLE/INITIALIZING
-        if agent.status == AgentStatus.IDLE:
-            agent.initialize()
-
         key = agent.name.strip().lower()
-        if key in self._agents:
-            self.logger.warning(f"Overwriting previously registered agent with name '{agent.name}'")
+        with self._lock:
+            # Initialize agent once per process-wide initialization state
+            if not getattr(agent, "is_initialized", False) and agent.status != AgentStatus.FAILED:
+                agent.initialize()
 
-        self._agents[key] = agent
-        self._agents[agent.agent_id.lower()] = agent
+            old_agent = self._agents.get(key)
+            if old_agent is not None and old_agent is not agent:
+                self.logger.warning(
+                    f"Overwriting previously registered agent with name '{agent.name}'"
+                )
+                old_id_key = old_agent.agent_id.strip().lower()
+                if self._agents.get(old_id_key) is old_agent:
+                    self._agents.pop(old_id_key, None)
+
+            self._agents[key] = agent
+            self._agents[agent.agent_id.lower()] = agent
         self.logger.info(
             f"Registered agent '{agent.name}' ({agent.agent_id}) with capabilities: "
             f"{[c.value for c in agent.capabilities]}"
@@ -48,22 +57,24 @@ class AgentOrchestrator:
     def unregister_agent(self, identifier: str) -> bool:
         """Unregister an agent by name or ID."""
         key = identifier.strip().lower()
-        agent = self._agents.get(key)
-        if not agent:
-            return False
+        with self._lock:
+            agent = self._agents.get(key)
+            if not agent:
+                return False
 
-        # Remove both name and agent_id keys
-        name_key = agent.name.strip().lower()
-        id_key = agent.agent_id.strip().lower()
-        self._agents.pop(name_key, None)
-        self._agents.pop(id_key, None)
+            # Remove both name and agent_id keys
+            name_key = agent.name.strip().lower()
+            id_key = agent.agent_id.strip().lower()
+            self._agents.pop(name_key, None)
+            self._agents.pop(id_key, None)
         self.logger.info(f"Unregistered agent '{agent.name}' ({agent.agent_id})")
         return True
 
     def get_agent(self, identifier: str) -> BaseAgent:
         """Retrieve an agent by name or unique ID."""
         key = identifier.strip().lower()
-        agent = self._agents.get(key)
+        with self._lock:
+            agent = self._agents.get(key)
         if not agent:
             raise AgentNotFoundError(identifier)
         return agent
@@ -72,7 +83,9 @@ class AgentOrchestrator:
         """Return list of unique registered agents."""
         seen = set()
         unique_agents: List[BaseAgent] = []
-        for agent in self._agents.values():
+        with self._lock:
+            candidates = list(self._agents.values())
+        for agent in candidates:
             if agent.agent_id not in seen:
                 seen.add(agent.agent_id)
                 unique_agents.append(agent)

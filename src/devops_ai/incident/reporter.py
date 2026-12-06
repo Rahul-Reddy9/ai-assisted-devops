@@ -4,7 +4,6 @@
 
 import json
 from pathlib import Path
-import re
 from typing import List, Optional, Union
 
 from rich.console import Console
@@ -16,6 +15,7 @@ from rich.text import Text
 from devops_ai.core.config import get_settings
 from devops_ai.core.exceptions import DevOpsAIError
 from devops_ai.core.file_io import atomic_write_text
+from devops_ai.core.logging import redact_configured_secrets, scrub_configured_data_structure
 from devops_ai.incident.models import (
     Incident,
     IncidentStatus,
@@ -26,20 +26,10 @@ from devops_ai.incident.models import (
 
 
 def sanitize_text(text: str) -> str:
-    """Best-effort redaction of API keys and credentials before export or display."""
+    """Best-effort redaction of API keys, tokens, passwords, and URL credentials before export/display."""
     if not text:
         return ""
-    try:
-        settings = get_settings()
-        sanitized = text
-        if settings.google_api_key:
-            raw = settings.google_api_key.get_secret_value()
-            if raw and raw in sanitized:
-                sanitized = sanitized.replace(raw, "[REDACTED_API_KEY]")
-        sanitized = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", sanitized)
-        return sanitized
-    except Exception:
-        return re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", text)
+    return redact_configured_secrets(text, settings_getter=get_settings)
 
 
 def _get_severity_color(severity: Union[Severity, str]) -> str:
@@ -94,13 +84,17 @@ class IncidentReporter:
         components_str = ", ".join(incident.components_affected) or "None"
 
         overview_text = Text()
-        overview_text.append(f"Incident ID: {incident.incident_id}\n", style="bold cyan")
+        overview_text.append(
+            f"Incident ID: {sanitize_text(incident.incident_id)}\n", style="bold cyan"
+        )
         overview_text.append("Status: ", style="bold")
         overview_text.append(f"{incident.status.value}\n", style=stat_color)
         overview_text.append("Severity: ", style="bold")
         overview_text.append(f"{incident.severity.value}\n", style=sev_color)
         overview_text.append(f"Category: {incident.category.value}\n", style="white")
-        overview_text.append(f"Components Affected: {components_str}\n", style="magenta")
+        overview_text.append(
+            f"Components Affected: {sanitize_text(components_str)}\n", style="magenta"
+        )
         overview_text.append(f"Created: {incident.created_at.isoformat()}\n", style="dim")
         overview_text.append(f"Updated: {incident.updated_at.isoformat()}\n", style="dim")
         if incident.resolved_at:
@@ -248,7 +242,7 @@ class IncidentReporter:
                 tl_table.add_row(
                     escape(entry.timestamp.isoformat()),
                     escape(entry.source.value),
-                    escape(entry.component),
+                    escape(sanitize_text(entry.component)),
                     f"[{s_color}]{escape(entry.severity.value)}[/{s_color}]",
                     escape(sanitize_text(entry.event)),
                 )
@@ -266,7 +260,7 @@ class IncidentReporter:
                 clean_val = sanitize_text(str(evalue))
                 if len(clean_val) > 120:
                     clean_val = clean_val[:117] + "..."
-                evid_table.add_row(escape(eid), escape(clean_val))
+                evid_table.add_row(escape(sanitize_text(str(eid))), escape(clean_val))
             con.print(evid_table)
 
     @classmethod
@@ -276,19 +270,19 @@ class IncidentReporter:
 
         # Title
         title_sanitized = sanitize_text(incident.title)
-        lines.append(f"# Incident Post-Mortem: {incident.incident_id} — {title_sanitized}\n")
+        inc_id_sanitized = sanitize_text(incident.incident_id)
+        lines.append(f"# Incident Post-Mortem: {inc_id_sanitized} — {title_sanitized}\n")
 
         # Executive Summary Table
         lines.append("## Executive Summary\n")
         lines.append("| Attribute | Value |")
         lines.append("| :--- | :--- |")
-        lines.append(f"| **Incident ID** | `{incident.incident_id}` |")
+        lines.append(f"| **Incident ID** | `{inc_id_sanitized}` |")
         lines.append(f"| **Status** | `{incident.status.value}` |")
         lines.append(f"| **Severity** | `{incident.severity.value}` |")
         lines.append(f"| **Category** | `{incident.category.value}` |")
-        lines.append(
-            f"| **Components Affected** | `{', '.join(incident.components_affected) or 'None'}` |"
-        )
+        safe_comps = ", ".join(sanitize_text(c) for c in incident.components_affected) or "None"
+        lines.append(f"| **Components Affected** | `{safe_comps}` |")
         lines.append(f"| **Created At (UTC)** | `{incident.created_at.isoformat()}` |")
         lines.append(f"| **Updated At (UTC)** | `{incident.updated_at.isoformat()}` |")
         resolved_str = incident.resolved_at.isoformat() if incident.resolved_at else "N/A"
@@ -417,7 +411,7 @@ class IncidentReporter:
             lines.append("| :--- | :--- | :--- | :--- | :--- |")
             for entry in incident.timeline:
                 lines.append(
-                    f"| `{entry.timestamp.isoformat()}` | `{entry.source.value}` | `{entry.component}` | `{entry.severity.value}` | {sanitize_text(entry.event)} |"
+                    f"| `{entry.timestamp.isoformat()}` | `{entry.source.value}` | `{sanitize_text(entry.component)}` | `{entry.severity.value}` | {sanitize_text(entry.event)} |"
                 )
             lines.append("")
         else:
@@ -431,7 +425,7 @@ class IncidentReporter:
             lines.append("| :--- | :--- |")
             for eid, evalue in sorted(catalog.items()):
                 clean_val = sanitize_text(str(evalue)).replace("|", "\\|").replace("\n", " ")
-                lines.append(f"| `{eid}` | {clean_val} |")
+                lines.append(f"| `{sanitize_text(str(eid))}` | {clean_val} |")
             lines.append("")
 
         if incident.evidence.log_snippets:
@@ -453,8 +447,8 @@ class IncidentReporter:
     def render_json(cls, incident: Incident, indent: int = 2) -> str:
         """Render the complete incident record as a formatted, sanitized JSON string."""
         raw_dict = incident.model_dump(mode="json")
-        raw_json = json.dumps(raw_dict, indent=indent, default=str)
-        return sanitize_text(raw_json)
+        sanitized_dict = scrub_configured_data_structure(raw_dict, settings_getter=get_settings)
+        return json.dumps(sanitized_dict, indent=indent, default=str)
 
     @classmethod
     def export_report(

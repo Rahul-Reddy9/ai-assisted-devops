@@ -48,6 +48,16 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
     def host(self) -> str:
         return self._host
 
+    @staticmethod
+    def _close_client(client) -> None:
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def _get_client(self):
         try:
             import ollama
@@ -59,29 +69,57 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
                 provider=self.provider_name,
             ) from None
 
+    @staticmethod
+    def _model_matches(configured: str, candidate: str) -> bool:
+        """Match model identifiers precisely, allowing implicit ':latest' only when untagged."""
+        cfg = configured.strip()
+        cand = candidate.strip()
+        if not cfg or not cand:
+            return False
+        if cfg == cand:
+            return True
+        cfg_tail = cfg.rsplit("/", 1)[-1]
+        cand_tail = cand.rsplit("/", 1)[-1]
+        if ":" not in cfg_tail and cand == f"{cfg}:latest":
+            return True
+        if ":" not in cand_tail and cfg == f"{cand}:latest":
+            return True
+        return False
+
     def check_health(self) -> bool:
-        """Verify Ollama service reachability and model availability."""
+        """Verify Ollama service reachability and model availability via client.list()."""
+        client = None
         try:
             client = self._get_client()
-            tags_response = client.tags()
-            models = [
-                m.get("name", "") if isinstance(m, dict) else getattr(m, "model", "")
-                for m in tags_response.get("models", [])
-            ]
-            # Match exact model name or prefix before tag
-            matched = any(
-                self._model == m or self._model.split(":")[0] == m.split(":")[0] for m in models
+            list_response = client.list()
+            raw_models = (
+                list_response.get("models", [])
+                if isinstance(list_response, dict)
+                else getattr(list_response, "models", [])
             )
+            models: List[str] = []
+            for entry in raw_models or []:
+                if isinstance(entry, dict):
+                    name = entry.get("model") or entry.get("name") or ""
+                else:
+                    name = getattr(entry, "model", None) or getattr(entry, "name", None) or ""
+                if isinstance(name, str) and name.strip():
+                    models.append(name.strip())
+
+            matched = any(self._model_matches(self._model, m) for m in models)
             if not matched:
                 logger.warning(
-                    f"Model '{self._model}' not found in Ollama tags. Available: {models}"
+                    f"Model '{self._model}' not found in Ollama list response. Available: {models}"
                 )
+                return False
             return True
         except Exception as e:
             sanitized = scrub_secrets(str(e))
             safe_host = redact_url_credentials(self._host)
             logger.debug(f"Ollama health check probe failed at '{safe_host}': {sanitized}")
             return False
+        finally:
+            self._close_client(client)
 
     def embed_text(self, text: str) -> List[float]:
         """Generate a dense vector embedding for a single text string."""
@@ -117,6 +155,8 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
                 f"Ollama embedding request failed at '{safe_host}' with model '{self._model}': {sanitized}",
                 provider=self.provider_name,
             ) from e
+        finally:
+            self._close_client(client)
 
     def embed_batch(self, texts: List[str]) -> List[List[float]]:
         """Generate dense vector embeddings for a list of text strings."""
@@ -160,3 +200,5 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
                 f"Ollama batch embedding request failed at '{safe_host}' with model '{self._model}': {sanitized}",
                 provider=self.provider_name,
             ) from e
+        finally:
+            self._close_client(client)

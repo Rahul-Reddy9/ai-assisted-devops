@@ -157,7 +157,14 @@ class RemediationAdvisor:
     def generate_recommendations(self, incident: Incident) -> List[RemediationAction]:
         """Generate structured advisory recommendations based on incident root cause and evidence."""
         actions: List[RemediationAction] = []
-        comp = incident.components_affected[0] if incident.components_affected else "service"
+        raw_comp = incident.components_affected[0] if incident.components_affected else "service"
+        comp = (
+            raw_comp
+            if isinstance(raw_comp, str)
+            and ".." not in raw_comp
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", raw_comp)
+            else "service"
+        )
         rc_title = (
             incident.root_cause.title if incident.root_cause else "Unknown Operational Anomaly"
         )

@@ -4,6 +4,7 @@
 
 import hashlib
 import re
+import threading
 from typing import Any, Dict, Set, Tuple
 
 from devops_ai.core.logging import scrub_secrets
@@ -13,6 +14,7 @@ class DocumentPreprocessor:
     """Preprocesses raw extracted document text for downstream chunking and indexing."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._seen_hashes: Set[str] = set()
 
     @staticmethod
@@ -22,19 +24,31 @@ class DocumentPreprocessor:
 
     def is_duplicate(self, content_hash: str) -> bool:
         """Check if a document with this content hash has already been processed."""
-        return content_hash in self._seen_hashes
+        with self._lock:
+            return content_hash in self._seen_hashes
 
     def register_hash(self, content_hash: str) -> None:
         """Register a content hash into the seen deduplication registry."""
-        self._seen_hashes.add(content_hash)
+        with self._lock:
+            self._seen_hashes.add(content_hash)
+
+    def try_register_hash(self, content_hash: str) -> bool:
+        """Atomically check and register a content hash; returns False if already present."""
+        with self._lock:
+            if content_hash in self._seen_hashes:
+                return False
+            self._seen_hashes.add(content_hash)
+            return True
 
     def unregister_hash(self, content_hash: str) -> None:
         """Remove a content hash from the deduplication registry (e.g. on indexing rollback)."""
-        self._seen_hashes.discard(content_hash)
+        with self._lock:
+            self._seen_hashes.discard(content_hash)
 
     def clear_registry(self) -> None:
         """Clear the deduplication registry."""
-        self._seen_hashes.clear()
+        with self._lock:
+            self._seen_hashes.clear()
 
     def preprocess(
         self,

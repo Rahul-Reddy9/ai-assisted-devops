@@ -3,6 +3,8 @@
 """Two-tier root cause analysis engine combining deterministic Tier 1 and AI-assisted Tier 2."""
 
 import datetime
+import inspect
+import threading
 import time
 from typing import List, Optional
 
@@ -11,6 +13,7 @@ from devops_ai.core.logging import get_logger
 from devops_ai.incident.ai_engine import Tier2AIEngine
 from devops_ai.incident.classifier import IncidentClassifier
 from devops_ai.incident.models import (
+    AlertSource,
     Category,
     Incident,
     IncidentStatus,
@@ -30,6 +33,14 @@ logger = get_logger("incident.analyzer")
 
 class IncidentAnalyzer:
     """Two-tier incident root cause analyzer with deterministic Tier 1 and AI-assisted Tier 2."""
+
+    @staticmethod
+    def _resolve_timeline_source(incident: Incident) -> AlertSource:
+        if incident.alerts:
+            return incident.alerts[0].source
+        if incident.timeline:
+            return incident.timeline[0].source
+        return AlertSource.MANUAL
 
     def __init__(
         self,
@@ -53,6 +64,7 @@ class IncidentAnalyzer:
         incident: Incident,
         force_tier2: bool = False,
         skip_tier2: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Incident:
         """Perform two-tier root cause analysis: deterministic Tier 1 followed by conditional Tier 2."""
         start_time = time.monotonic()
@@ -214,9 +226,7 @@ class IncidentAnalyzer:
         incident.timeline.append(
             TimelineEntry(
                 timestamp=now,
-                source=incident.alerts[0].source
-                if incident.alerts
-                else incident.timeline[0].source,
+                source=self._resolve_timeline_source(incident),
                 component=incident.components_affected[0]
                 if incident.components_affected
                 else "system",
@@ -243,12 +253,33 @@ class IncidentAnalyzer:
         if incident.metadata.get("tier_2_attempted") is True and not force_tier2:
             should_escalate = False
 
+        if cancel_event is not None and cancel_event.is_set():
+            incident.metadata["tier_2_attempted"] = False
+            incident.metadata["tier_2_skipped"] = True
+            incident.metadata["tier_2_skip_reason"] = (
+                "Cooperative cancellation requested prior to Tier 2 AI investigation"
+            )
+            should_escalate = False
+
         if should_escalate and (self.auto_tier2 or force_tier2):
             t2_start = time.monotonic()
-            ai_hypothesis = self.ai_engine.investigate(incident)
+            if (
+                cancel_event is not None
+                and "cancel_event" in inspect.signature(self.ai_engine.investigate).parameters
+            ):
+                ai_hypothesis = self.ai_engine.investigate(incident, cancel_event=cancel_event)
+            else:
+                ai_hypothesis = self.ai_engine.investigate(incident)
             t2_duration = time.monotonic() - t2_start
 
-            if ai_hypothesis:
+            if cancel_event is not None and cancel_event.is_set():
+                incident.metadata["tier_2_attempted"] = True
+                incident.metadata["tier_2_skipped"] = True
+                incident.metadata["tier_2_skip_reason"] = (
+                    "Cooperative cancellation requested during Tier 2 AI investigation"
+                )
+                return incident
+            elif ai_hypothesis:
                 # Tier 2 AI investigation succeeded
                 t1_primary = incident.root_cause
 
@@ -304,9 +335,7 @@ class IncidentAnalyzer:
                 incident.timeline.append(
                     TimelineEntry(
                         timestamp=t2_now,
-                        source=incident.alerts[0].source
-                        if incident.alerts
-                        else incident.timeline[0].source,
+                        source=self._resolve_timeline_source(incident),
                         component=incident.components_affected[0]
                         if incident.components_affected
                         else "system",
@@ -326,9 +355,7 @@ class IncidentAnalyzer:
                 incident.timeline.append(
                     TimelineEntry(
                         timestamp=t2_now,
-                        source=incident.alerts[0].source
-                        if incident.alerts
-                        else incident.timeline[0].source,
+                        source=self._resolve_timeline_source(incident),
                         component=incident.components_affected[0]
                         if incident.components_affected
                         else "system",
@@ -345,7 +372,11 @@ class IncidentAnalyzer:
             # Tier 2 skipped
             incident.metadata["tier_2_attempted"] = False
             incident.metadata["tier_2_skipped"] = True
-            if not (incident.metadata.get("escalate_to_tier_2", False) or force_tier2):
+            if cancel_event is not None and cancel_event.is_set():
+                incident.metadata["tier_2_skip_reason"] = (
+                    "Cooperative cancellation requested prior to Tier 2 AI investigation"
+                )
+            elif not (incident.metadata.get("escalate_to_tier_2", False) or force_tier2):
                 incident.metadata["tier_2_skip_reason"] = (
                     "Deterministic Tier 1 confidence is sufficiently high; escalation criteria not triggered"
                 )

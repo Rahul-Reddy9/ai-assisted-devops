@@ -2,7 +2,9 @@
 # Licensed under the Apache License, Version 2.0
 """High-level document ingestion and chunking pipeline for RAG subsystems."""
 
+import hashlib
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Union
 
 from devops_ai.core.config import Settings, get_settings
@@ -14,10 +16,10 @@ from devops_ai.core.exceptions import (
     EmbeddingProviderError,
     VectorStoreError,
 )
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import get_logger, scrub_data_structure, scrub_secrets
 from devops_ai.rag.chunker import SmartChunker
 from devops_ai.rag.embeddings.base import BaseEmbeddingProvider
-from devops_ai.rag.extractors import get_extractor
+from devops_ai.rag.extractors import get_extractor, resolve_allowed_formats
 from devops_ai.rag.models import (
     DocumentChunk,
     DocumentFormat,
@@ -63,12 +65,31 @@ class DocumentIngestionPipeline:
         self.skip_duplicates = skip_duplicates
         self.embedding_provider = embedding_provider
         self.vector_store = vector_store
+        self._index_lock = threading.RLock()
+        self._precomputed_tls = threading.local()
+        self._path_locks_guard = threading.Lock()
+        self._path_locks: Dict[str, threading.RLock] = {}
         self.logger = get_logger("rag.pipeline")
 
-    def _index_chunks(self, chunks: List[DocumentChunk]) -> Dict[str, Any]:
-        """Generate vector embeddings and index chunks into vector store if configured."""
+    def _get_path_lock(self, source_key: str) -> threading.RLock:
+        """Return a per-source lock to serialize concurrent updates to the same document path."""
+        with self._path_locks_guard:
+            lock = self._path_locks.get(source_key)
+            if lock is None:
+                lock = threading.RLock()
+                self._path_locks[source_key] = lock
+            return lock
+
+    @staticmethod
+    def _build_document_id(source_key: str, content_hash: str) -> str:
+        """Build a deterministic document ID scoped cleanly to (source_key, content_hash)."""
+        digest = hashlib.sha256(f"{source_key}\0{content_hash}".encode("utf-8")).hexdigest()
+        return f"DOC-{digest[:12].upper()}"
+
+    def _compute_embeddings(self, chunks: List[DocumentChunk]) -> Optional[List[List[float]]]:
+        """Generate vector embeddings outside indexing locks so network calls run concurrently."""
         if not chunks or self.vector_store is None or self.embedding_provider is None:
-            return {}
+            return None
 
         texts = [chunk.content for chunk in chunks]
         batch_size = self.settings.rag_embedding_batch_size
@@ -78,6 +99,41 @@ class DocumentIngestionPipeline:
             batch_texts = texts[i : i + batch_size]
             batch_embeddings = self.embedding_provider.embed_batch(batch_texts)
             all_embeddings.extend(batch_embeddings)
+        return all_embeddings
+
+    def _index_and_purge(
+        self, chunks: List[DocumentChunk], source_path: str, doc_id: str
+    ) -> Dict[str, Any]:
+        """Compute embeddings unlocked, then atomically upsert chunks and purge obsolete versions."""
+        precomputed = self._compute_embeddings(chunks)
+        self._precomputed_tls.entry = (id(chunks), precomputed)
+        try:
+            with self._index_lock:
+                indexing_meta = self._index_chunks(chunks)
+                if self.vector_store is not None:
+                    purged = self.vector_store.delete_by_source_path(
+                        source_path=source_path,
+                        exclude_document_id=doc_id,
+                    )
+                    if purged > 0:
+                        self.logger.debug(
+                            f"Purged {purged} obsolete chunks for source '{source_path}'"
+                        )
+                return indexing_meta
+        finally:
+            self._precomputed_tls.entry = None
+
+    def _index_chunks(self, chunks: List[DocumentChunk]) -> Dict[str, Any]:
+        """Index chunks using unlocked precomputed embeddings when available."""
+        if not chunks or self.vector_store is None or self.embedding_provider is None:
+            return {}
+
+        tls_entry = getattr(self._precomputed_tls, "entry", None)
+        if tls_entry is not None and tls_entry[0] == id(chunks) and tls_entry[1] is not None:
+            all_embeddings = tls_entry[1]
+            self._precomputed_tls.entry = None
+        else:
+            all_embeddings = self._compute_embeddings(chunks) or []
 
         self.vector_store.add_chunks(chunks=chunks, embeddings=all_embeddings)
         return {
@@ -110,7 +166,9 @@ class DocumentIngestionPipeline:
                 f"Cannot resolve path '{file_path}': {e}", source=str(file_path)
             ) from e
 
-        if allowed_root:
+        if allowed_root is not None:
+            if not str(allowed_root).strip():
+                raise DocumentSecurityError("Invalid empty allowed_root path provided")
             try:
                 root_resolved = allowed_root.resolve()
             except OSError as e:
@@ -122,7 +180,7 @@ class DocumentIngestionPipeline:
                 resolved.relative_to(root_resolved)
             except ValueError as e:
                 raise DocumentSecurityError(
-                    f"Access denied: file path '{resolved}' escapes allowed root directory '{root_resolved}'"
+                    f"Access denied: file path '{resolved.name}' escapes allowed root directory"
                 ) from e
 
         return resolved
@@ -136,7 +194,7 @@ class DocumentIngestionPipeline:
     ) -> IngestionResult:
         """Ingest, extract, normalize, and chunk a document from disk."""
         path_obj = Path(file_path)
-        root_obj = Path(allowed_root) if allowed_root else None
+        root_obj = Path(allowed_root) if allowed_root is not None else None
 
         registered_hash: Optional[str] = None
         doc_id: Optional[str] = None
@@ -153,107 +211,105 @@ class DocumentIngestionPipeline:
                     f"Target path is not a regular file: {resolved_path}", source=str(resolved_path)
                 )
 
-            # 2. Select extractor and extract text
-            extractor = get_extractor(resolved_path, max_pdf_pages=self.max_pdf_pages)
-            raw_text, extractor_meta = extractor.extract(
-                resolved_path, max_bytes=self.max_file_size_bytes
-            )
-
-            # 3. Preprocess and normalize text
-            normalized_text, preprocessor_metrics = self.preprocessor.preprocess(raw_text)
-
-            if preprocessor_metrics.get("is_empty", False):
-                self.logger.warning(
-                    f"Document '{resolved_path.name}' is empty after normalization; skipping chunking"
+            with self._get_path_lock(str(resolved_path)):
+                # 2. Select extractor and extract text
+                extractor = get_extractor(
+                    resolved_path,
+                    max_pdf_pages=self.max_pdf_pages,
+                    allowed_formats=self.settings.rag_allowed_formats,
                 )
-                return IngestionResult(
-                    source_path=str(resolved_path),
-                    status=IngestionStatus.SKIPPED,
-                    error="Document is empty or contains no readable non-whitespace text",
-                    metadata={"empty_content": True},
+                raw_text, extractor_meta = extractor.extract(
+                    resolved_path, max_bytes=self.max_file_size_bytes
                 )
 
-            # 4. Deduplication
-            content_hash = preprocessor_metrics["content_hash"]
-            if self.skip_duplicates and self.preprocessor.is_duplicate(content_hash):
-                self.logger.info(
-                    f"Skipping duplicate document '{resolved_path.name}' with content hash: {content_hash[:12]}"
-                )
-                return IngestionResult(
-                    source_path=str(resolved_path),
-                    status=IngestionStatus.SKIPPED,
-                    content_hash=content_hash,
-                    error="Duplicate document detected (identical content hash already ingested)",
-                    metadata={"duplicate": True, "content_hash": content_hash},
-                )
+                # 3. Preprocess and normalize text
+                normalized_text, preprocessor_metrics = self.preprocessor.preprocess(raw_text)
 
-            self.preprocessor.register_hash(content_hash)
-            registered_hash = content_hash
-
-            # 5. Build SourceDocument model
-            doc_format = DocumentFormat.from_extension(resolved_path.suffix)
-            doc_id = f"DOC-{content_hash[:12].upper()}"
-
-            all_custom_attrs = dict(extractor_meta)
-            if custom_metadata:
-                all_custom_attrs.update(custom_metadata)
-
-            file_size = resolved_path.stat().st_size
-            doc_meta = DocumentMetadata(
-                source_filename=resolved_path.name,
-                source_format=doc_format,
-                source_path=str(resolved_path),
-                content_hash=content_hash,
-                file_size_bytes=file_size,
-                character_count=len(normalized_text),
-                custom_attributes=all_custom_attrs,
-            )
-
-            source_doc = SourceDocument(
-                document_id=doc_id,
-                raw_content=normalized_text,
-                metadata=doc_meta,
-            )
-
-            # 6. Generate intelligent chunks
-            chunks = self.chunker.chunk_document(source_doc)
-
-            # 7. Generate embeddings and index chunks into vector store (if configured)
-            indexing_meta = self._index_chunks(chunks)
-
-            # 8. Purge obsolete chunks originating from prior versions of this file path
-            if self.vector_store is not None:
-                purged = self.vector_store.delete_by_source_path(
-                    source_path=str(resolved_path),
-                    exclude_document_id=doc_id,
-                )
-                if purged > 0:
-                    self.logger.debug(
-                        f"Purged {purged} obsolete chunks for source file '{resolved_path.name}'"
+                if preprocessor_metrics.get("is_empty", False):
+                    self.logger.warning(
+                        f"Document '{resolved_path.name}' is empty after normalization; skipping chunking"
+                    )
+                    return IngestionResult(
+                        source_path=str(resolved_path),
+                        status=IngestionStatus.SKIPPED,
+                        error="Document is empty or contains no readable non-whitespace text",
+                        metadata={"empty_content": True},
                     )
 
-            self.logger.info(
-                f"Ingested document '{resolved_path.name}' ({doc_id}) into {len(chunks)} chunks "
-                f"({len(normalized_text)} chars)"
-            )
+                # 4. Atomic Deduplication
+                content_hash = preprocessor_metrics["content_hash"]
+                if self.skip_duplicates:
+                    if not self.preprocessor.try_register_hash(content_hash):
+                        self.logger.info(
+                            f"Skipping duplicate document '{resolved_path.name}' with content hash: {content_hash[:12]}"
+                        )
+                        return IngestionResult(
+                            source_path=str(resolved_path),
+                            status=IngestionStatus.SKIPPED,
+                            content_hash=content_hash,
+                            error="Duplicate document detected (identical content hash already ingested)",
+                            metadata={"duplicate": True, "content_hash": content_hash},
+                        )
+                    registered_hash = content_hash
+                else:
+                    self.preprocessor.register_hash(content_hash)
 
-            result_metadata: Dict[str, Any] = {
-                "file_size_bytes": file_size,
-                "character_count": len(normalized_text),
-                "has_code_blocks": preprocessor_metrics.get("has_code_blocks", False),
-            }
-            if indexing_meta:
-                result_metadata.update(indexing_meta)
+                # 5. Build SourceDocument model with per-source doc_id and scrubbed metadata
+                doc_format = DocumentFormat.from_extension(resolved_path.suffix)
+                doc_id = self._build_document_id(str(resolved_path), content_hash)
 
-            return IngestionResult(
-                document_id=doc_id,
-                source_path=str(resolved_path),
-                status=IngestionStatus.SUCCESS,
-                chunks=chunks,
-                total_chunks=len(chunks),
-                content_hash=content_hash,
-                metadata=result_metadata,
-            )
+                all_custom_attrs = dict(extractor_meta)
+                if custom_metadata:
+                    all_custom_attrs.update(custom_metadata)
+                all_custom_attrs = scrub_data_structure(all_custom_attrs)
+
+                file_size = int(extractor_meta.get("raw_size_bytes", resolved_path.stat().st_size))
+                doc_meta = DocumentMetadata(
+                    source_filename=resolved_path.name,
+                    source_format=doc_format,
+                    source_path=str(resolved_path),
+                    content_hash=content_hash,
+                    file_size_bytes=file_size,
+                    character_count=len(normalized_text),
+                    custom_attributes=all_custom_attrs,
+                )
+
+                source_doc = SourceDocument(
+                    document_id=doc_id,
+                    raw_content=normalized_text,
+                    metadata=doc_meta,
+                )
+
+                # 6. Generate intelligent chunks
+                chunks = self.chunker.chunk_document(source_doc)
+
+                # 7. Embed unlocked, then atomically upsert chunks and purge obsolete versions for this path
+                indexing_meta = self._index_and_purge(
+                    chunks=chunks, source_path=str(resolved_path), doc_id=doc_id
+                )
+
+                self.logger.info(
+                    f"Ingested document '{resolved_path.name}' ({doc_id}) into {len(chunks)} chunks "
+                    f"({len(normalized_text)} chars)"
+                )
+
+                result_metadata: Dict[str, Any] = {
+                    "file_size_bytes": file_size,
+                    "character_count": len(normalized_text),
+                    "has_code_blocks": preprocessor_metrics.get("has_code_blocks", False),
+                }
+                if indexing_meta:
+                    result_metadata.update(indexing_meta)
+
+                return IngestionResult(
+                    document_id=doc_id,
+                    source_path=str(resolved_path),
+                    status=IngestionStatus.SUCCESS,
+                    chunks=chunks,
+                    total_chunks=len(chunks),
+                    content_hash=content_hash,
+                    metadata=result_metadata,
+                )
 
         except (
             DocumentSecurityError,
@@ -272,13 +328,14 @@ class DocumentIngestionPipeline:
                     self.logger.warning(
                         f"Failed to cleanup vectors for document '{doc_id}': {cleanup_err}"
                     )
-            self.logger.error(f"Ingestion error on '{path_obj}': {e}")
+            safe_err = scrub_secrets(str(e))
+            self.logger.error(f"Ingestion error on '{path_obj.name}': {safe_err}")
             if raise_on_error:
                 raise
             return IngestionResult(
                 source_path=str(path_obj),
                 status=IngestionStatus.FAILED,
-                error=str(e),
+                error=safe_err,
                 metadata={"error_type": type(e).__name__},
             )
         except Exception as e:
@@ -291,15 +348,16 @@ class DocumentIngestionPipeline:
                     self.logger.warning(
                         f"Failed to cleanup vectors for document '{doc_id}': {cleanup_err}"
                     )
-            self.logger.error(f"Unexpected error ingesting '{path_obj}': {e}")
+            safe_err = scrub_secrets(str(e))
+            self.logger.error(f"Unexpected error ingesting '{path_obj.name}': {safe_err}")
             if raise_on_error:
                 raise DocumentIngestionError(
-                    f"Unexpected failure: {e}", source=str(path_obj)
+                    f"Unexpected failure: {safe_err}", source=str(path_obj)
                 ) from e
             return IngestionResult(
                 source_path=str(path_obj),
                 status=IngestionStatus.FAILED,
-                error=f"Unexpected error: {e}",
+                error=f"Unexpected error: {safe_err}",
                 metadata={"error_type": "UnexpectedException"},
             )
 
@@ -311,7 +369,10 @@ class DocumentIngestionPipeline:
         raise_on_error: bool = False,
     ) -> List[IngestionResult]:
         """Ingest all supported documents from a directory."""
-        directory = Path(dir_path)
+        raw_dir = Path(dir_path)
+        root_obj = Path(allowed_root) if allowed_root is not None else None
+        directory = self._validate_path_security(raw_dir, root_obj)
+
         if not directory.exists():
             raise DocumentIngestionError(f"Directory not found: {directory}", source=str(directory))
         if not directory.is_dir():
@@ -320,14 +381,24 @@ class DocumentIngestionPipeline:
             )
 
         results: List[IngestionResult] = []
+        raw_allowed = self.settings.rag_allowed_formats
+        allowed_cfg = {ext.strip().lower() for ext in raw_allowed if ext and ext.strip()}
         supported_exts = {".md", ".markdown", ".txt", ".text", ".pdf", ".json", ".yaml", ".yml"}
+        if raw_allowed is not None:
+            allowed_formats = resolve_allowed_formats(raw_allowed)
+            supported_exts = {
+                candidate
+                for candidate in supported_exts
+                if candidate in allowed_cfg
+                or DocumentFormat.from_extension(candidate) in allowed_formats
+            }
 
         pattern = "**/*" if recursive else "*"
         for item in sorted(directory.glob(pattern)):
             if item.is_file() and item.suffix.lower() in supported_exts:
                 res = self.ingest_file(
                     file_path=item,
-                    allowed_root=allowed_root,
+                    allowed_root=root_obj or directory,
                     raise_on_error=raise_on_error,
                 )
                 results.append(res)
@@ -345,71 +416,99 @@ class DocumentIngestionPipeline:
         """Directly ingest an in-memory text payload as a document."""
         registered_hash: Optional[str] = None
         doc_id: Optional[str] = None
-        source_uri = f"memory://{source_name}"
+        raw_source = str(source_name)
+        safe_source = raw_source.strip()
+        source_uri = f"memory://{safe_source}"
         try:
-            normalized_text, preprocessor_metrics = self.preprocessor.preprocess(content)
-            if preprocessor_metrics.get("is_empty", False):
-                return IngestionResult(
-                    source_path=source_name,
-                    status=IngestionStatus.SKIPPED,
-                    error="Document text is empty",
+            if (
+                "\x00" in raw_source
+                or not safe_source
+                or ".." in Path(safe_source).parts
+                or any(sep in safe_source for sep in ("/", "\\"))
+            ):
+                raise DocumentSecurityError(
+                    f"Unsafe in-memory document source name: '{scrub_secrets(raw_source)}'"
                 )
 
-            content_hash = preprocessor_metrics["content_hash"]
-            if self.skip_duplicates and self.preprocessor.is_duplicate(content_hash):
-                return IngestionResult(
-                    source_path=source_name,
-                    status=IngestionStatus.SKIPPED,
-                    content_hash=content_hash,
-                    error="Duplicate text content detected",
+            raw_allowed = self.settings.rag_allowed_formats
+            if raw_allowed is not None:
+                allowed_formats = resolve_allowed_formats(raw_allowed)
+                if format not in allowed_formats:
+                    raise DocumentFormatError(
+                        f"Document format '{format.value}' is not enabled in rag_allowed_formats configuration",
+                        format_type=format.value,
+                    )
+
+            payload_size = len(content.encode("utf-8"))
+            if payload_size > self.max_file_size_bytes:
+                raise DocumentSizeLimitError(
+                    f"In-memory text payload of {payload_size} bytes exceeds allowed limit of {self.max_file_size_bytes} bytes",
+                    size=payload_size,
+                    limit=self.max_file_size_bytes,
                 )
 
-            self.preprocessor.register_hash(content_hash)
-            registered_hash = content_hash
-            doc_id = f"DOC-{content_hash[:12].upper()}"
+            with self._get_path_lock(source_uri):
+                normalized_text, preprocessor_metrics = self.preprocessor.preprocess(content)
+                if preprocessor_metrics.get("is_empty", False):
+                    return IngestionResult(
+                        source_path=source_uri,
+                        status=IngestionStatus.SKIPPED,
+                        error="Document text is empty",
+                    )
 
-            meta = DocumentMetadata(
-                source_filename=source_name,
-                source_format=format,
-                source_path=source_uri,
-                content_hash=content_hash,
-                file_size_bytes=len(content.encode("utf-8")),
-                character_count=len(normalized_text),
-                custom_attributes=custom_metadata or {},
-            )
-            source_doc = SourceDocument(
-                document_id=doc_id,
-                raw_content=normalized_text,
-                metadata=meta,
-            )
+                content_hash = preprocessor_metrics["content_hash"]
+                if self.skip_duplicates:
+                    if not self.preprocessor.try_register_hash(content_hash):
+                        return IngestionResult(
+                            source_path=source_uri,
+                            status=IngestionStatus.SKIPPED,
+                            content_hash=content_hash,
+                            error="Duplicate text content detected",
+                        )
+                    registered_hash = content_hash
+                else:
+                    self.preprocessor.register_hash(content_hash)
 
-            chunks = self.chunker.chunk_document(source_doc)
-            indexing_meta = self._index_chunks(chunks)
+                doc_id = self._build_document_id(source_uri, content_hash)
+                scrubbed_custom = scrub_data_structure(custom_metadata or {})
 
-            # Purge obsolete chunks originating from prior in-memory versions of this source
-            if self.vector_store is not None:
-                self.vector_store.delete_by_source_path(
+                meta = DocumentMetadata(
+                    source_filename=safe_source,
+                    source_format=format,
                     source_path=source_uri,
-                    exclude_document_id=doc_id,
+                    content_hash=content_hash,
+                    file_size_bytes=payload_size,
+                    character_count=len(normalized_text),
+                    custom_attributes=scrubbed_custom,
+                )
+                source_doc = SourceDocument(
+                    document_id=doc_id,
+                    raw_content=normalized_text,
+                    metadata=meta,
                 )
 
-            result_metadata: Dict[str, Any] = {
-                "in_memory": True,
-                "character_count": len(normalized_text),
-                "has_code_blocks": preprocessor_metrics.get("has_code_blocks", False),
-            }
-            if indexing_meta:
-                result_metadata.update(indexing_meta)
+                chunks = self.chunker.chunk_document(source_doc)
+                indexing_meta = self._index_and_purge(
+                    chunks=chunks, source_path=source_uri, doc_id=doc_id
+                )
 
-            return IngestionResult(
-                document_id=doc_id,
-                source_path=source_uri,
-                status=IngestionStatus.SUCCESS,
-                chunks=chunks,
-                total_chunks=len(chunks),
-                content_hash=content_hash,
-                metadata=result_metadata,
-            )
+                result_metadata: Dict[str, Any] = {
+                    "in_memory": True,
+                    "character_count": len(normalized_text),
+                    "has_code_blocks": preprocessor_metrics.get("has_code_blocks", False),
+                }
+                if indexing_meta:
+                    result_metadata.update(indexing_meta)
+
+                return IngestionResult(
+                    document_id=doc_id,
+                    source_path=source_uri,
+                    status=IngestionStatus.SUCCESS,
+                    chunks=chunks,
+                    total_chunks=len(chunks),
+                    content_hash=content_hash,
+                    metadata=result_metadata,
+                )
         except (
             DocumentSecurityError,
             DocumentSizeLimitError,

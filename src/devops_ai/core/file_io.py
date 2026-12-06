@@ -163,3 +163,18 @@ def atomic_write_text(
                 temp_path.unlink()
             except OSError:
                 pass
+
+
+def restrict_file_permissions(path: Union[str, Path]) -> None:
+    """Apply restrictive 0600 file permissions on POSIX systems.
+
+    On Windows (``os.name == "nt"``), POSIX chmod bits do not enforce NTFS ACLs.
+    """
+    if os.name == "nt":
+        return
+    try:
+        resolved = Path(path)
+        if resolved.exists():
+            os.chmod(resolved, 0o600)
+    except OSError as exc:
+        logger.debug(f"Unable to chmod '{Path(path).name}': {exc}")

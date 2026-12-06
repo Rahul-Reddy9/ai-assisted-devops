@@ -160,19 +160,25 @@ def test_ollama_embedding_provider_errors_and_secret_scrubbing():
 
 
 def test_ollama_embedding_provider_health_check():
-    """Verify check_health queries Ollama tags endpoint and matches models."""
+    """Verify check_health queries Ollama list() API with real ListResponse schema and matches models."""
+    import ollama
+
     provider = OllamaEmbeddingProvider(model="nomic-embed-text:latest")
 
-    mock_client = MagicMock()
-    mock_client.tags.return_value = {
-        "models": [{"name": "nomic-embed-text:latest"}, {"name": "llama3.2:1b"}]
-    }
+    list_resp = ollama.ListResponse(
+        models=[
+            ollama.ListResponse.Model(model="nomic-embed-text:latest"),
+            ollama.ListResponse.Model(model="llama3.2:1b"),
+        ]
+    )
+    mock_client = MagicMock(spec=ollama.Client)
+    mock_client.list.return_value = list_resp
 
     with patch.object(provider, "_get_client", return_value=mock_client):
         assert provider.check_health() is True
 
     # Failure returns False without crashing
-    mock_client.tags.side_effect = Exception("Daemon unavailable")
+    mock_client.list.side_effect = Exception("Daemon unavailable")
     with patch.object(provider, "_get_client", return_value=mock_client):
         assert provider.check_health() is False
 
@@ -247,7 +253,7 @@ def test_ollama_embedding_provider_redacts_url_credentials_in_errors(caplog):
 
     mock_client = MagicMock()
     mock_client.embed.side_effect = RuntimeError("Timeout connecting to ollama")
-    mock_client.tags.side_effect = RuntimeError("Tags probe timed out")
+    mock_client.list.side_effect = RuntimeError("List probe timed out")
 
     provider = OllamaEmbeddingProvider(
         model="nomic-embed-text",

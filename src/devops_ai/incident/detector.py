@@ -8,6 +8,7 @@ import uuid
 
 from devops_ai.core.config import Settings, get_settings
 from devops_ai.core.logging import get_logger
+from devops_ai.incident.correlator import normalize_timestamp, sanitize_alert
 from devops_ai.incident.models import (
     Alert,
     Category,
@@ -53,14 +54,18 @@ class IncidentDetector:
     def ingest_alert(self, alert: Alert) -> Incident:
         """Process an incoming alert, applying deduplication and reopening rules."""
         now = datetime.datetime.now(datetime.timezone.utc)
+        sanitized_alert = sanitize_alert(alert)
+        sanitized_message = sanitized_alert.message
+        sanitized_raw_data = sanitized_alert.raw_data
 
-        # 1. Check existing active incidents for duplicate alerts within cooldown
-        active_incidents = self.repository.list_all(limit=200)
+        # 1. Check existing active/reopen-eligible incidents up to retention capacity
+        scan_limit = max(500, self.settings.incident_max_records)
+        active_incidents = self.repository.list_all(limit=scan_limit)
 
         for existing in active_incidents:
             # Check for fingerprint match in existing alert records
             has_matching_fingerprint = any(
-                a.fingerprint == alert.fingerprint for a in existing.alerts
+                a.fingerprint == sanitized_alert.fingerprint for a in existing.alerts
             )
 
             if has_matching_fingerprint:
@@ -71,48 +76,57 @@ class IncidentDetector:
                     IncidentStatus.INVESTIGATING,
                     IncidentStatus.ANALYZED,
                 ):
-                    time_since_update = (now - existing.updated_at).total_seconds()
+                    time_since_update = (
+                        now - normalize_timestamp(existing.updated_at)
+                    ).total_seconds()
                     if time_since_update <= self.cooldown_seconds:
                         logger.info(
-                            f"Suppressing duplicate alert '{alert.alert_id}' for incident "
+                            f"Suppressing duplicate alert '{sanitized_alert.alert_id}' for incident "
                             f"'{existing.incident_id}' (cooldown active: {time_since_update:.1f}s <= {self.cooldown_seconds}s)."
                         )
                         # Increment recurrence on matching alert inside incident
+                        matched_recurrence = 1
                         for a in existing.alerts:
-                            if a.fingerprint == alert.fingerprint:
+                            if a.fingerprint == sanitized_alert.fingerprint:
                                 a.recurrence_count += 1
+                                matched_recurrence = a.recurrence_count
 
                         existing.updated_at = now
                         existing.timeline.append(
                             TimelineEntry(
                                 timestamp=now,
-                                source=alert.source,
-                                component=alert.component,
-                                event=f"Recurring alert: {alert.message} (recurrence: {existing.alerts[0].recurrence_count})",
-                                severity=alert.severity,
+                                source=sanitized_alert.source,
+                                component=sanitized_alert.component,
+                                event=f"Recurring alert: {sanitized_message} (recurrence: {matched_recurrence})",
+                                severity=sanitized_alert.severity,
                             )
                         )
                         return self.repository.save(existing)
 
                 # Case B: Resolved incident within reopen window -> Reopen incident
                 elif existing.status == IncidentStatus.RESOLVED:
-                    resolved_time = existing.resolved_at or existing.updated_at
+                    resolved_time = normalize_timestamp(existing.resolved_at or existing.updated_at)
                     time_since_resolve = (now - resolved_time).total_seconds()
                     if time_since_resolve <= self.reopen_window_seconds:
                         logger.warning(
                             f"Reopening resolved incident '{existing.incident_id}' due to recurring "
-                            f"alert '{alert.alert_id}' within reopen window ({time_since_resolve:.1f}s <= {self.reopen_window_seconds}s)."
+                            f"alert '{sanitized_alert.alert_id}' within reopen window ({time_since_resolve:.1f}s <= {self.reopen_window_seconds}s)."
                         )
                         existing.status = IncidentStatus.DETECTED
                         existing.resolved_at = None
                         existing.updated_at = now
+                        matched_recurrence = 1
+                        for a in existing.alerts:
+                            if a.fingerprint == sanitized_alert.fingerprint:
+                                a.recurrence_count += 1
+                                matched_recurrence = a.recurrence_count
                         existing.timeline.append(
                             TimelineEntry(
                                 timestamp=now,
-                                source=alert.source,
-                                component=alert.component,
-                                event=f"Reopened incident: recurring alert '{alert.message}'",
-                                severity=alert.severity,
+                                source=sanitized_alert.source,
+                                component=sanitized_alert.component,
+                                event=f"Reopened incident: recurring alert '{sanitized_message}' (recurrence: {matched_recurrence})",
+                                severity=sanitized_alert.severity,
                             )
                         )
                         saved = self.repository.save(existing)
@@ -124,47 +138,55 @@ class IncidentDetector:
         rand_id = uuid.uuid4().hex[:6].upper()
         incident_id = f"INC-{ts_str}-{rand_id}"
 
-        evidence_key = f"EVID-ALERT-{alert.alert_id}"
+        evidence_key = f"EVID-ALERT-{sanitized_alert.alert_id}"
         evidence = CorrelatedEvidence(
-            evidence_catalog={evidence_key: f"[{alert.source.value}] {alert.message}"},
-            log_snippets=[alert.message] if alert.source.value == "LOGS" else [],
-            container_states=[alert.raw_data] if alert.source.value == "DOCKER" else [],
-            k8s_events=[alert.raw_data] if alert.source.value == "KUBERNETES" else [],
-            probe_failures=[alert.raw_data] if alert.source.value == "HEALTH_PROBE" else [],
-            metric_anomalies={alert.component: float(alert.raw_data.get("cpu_percent", 0.0))}
-            if alert.source.value == "METRICS"
+            evidence_catalog={
+                evidence_key: f"[{sanitized_alert.source.value}] {sanitized_message}"
+            },
+            log_snippets=[sanitized_message] if sanitized_alert.source.value == "LOGS" else [],
+            container_states=[sanitized_raw_data]
+            if sanitized_alert.source.value == "DOCKER"
+            else [],
+            k8s_events=[sanitized_raw_data] if sanitized_alert.source.value == "KUBERNETES" else [],
+            probe_failures=[sanitized_raw_data]
+            if sanitized_alert.source.value == "HEALTH_PROBE"
+            else [],
+            metric_anomalies={
+                sanitized_alert.component: float(sanitized_raw_data.get("cpu_percent", 0.0))
+            }
+            if sanitized_alert.source.value == "METRICS"
             else {},
         )
 
         incident = Incident(
             incident_id=incident_id,
             version=1,
-            title=f"Incident in {alert.component}: {alert.message[:75]}",
+            title=f"Incident in {sanitized_alert.component}: {sanitized_message[:75]}",
             category=Category.UNKNOWN,
-            severity=alert.severity,
+            severity=sanitized_alert.severity,
             status=IncidentStatus.DETECTED,
             created_at=now,
             updated_at=now,
-            components_affected=[alert.component],
-            alerts=[alert],
+            components_affected=[sanitized_alert.component],
+            alerts=[sanitized_alert],
             timeline=[
                 TimelineEntry(
                     timestamp=now,
-                    source=alert.source,
-                    component=alert.component,
-                    event=alert.message,
-                    severity=alert.severity,
+                    source=sanitized_alert.source,
+                    component=sanitized_alert.component,
+                    event=sanitized_message,
+                    severity=sanitized_alert.severity,
                 )
             ],
             evidence=evidence,
-            metadata={"initial_fingerprint": alert.fingerprint},
+            metadata={"initial_fingerprint": sanitized_alert.fingerprint},
         )
 
         saved = self.repository.save(incident)
-        record_incident_detected(severity=alert.severity.value, category="UNKNOWN")
+        record_incident_detected(severity=sanitized_alert.severity.value, category="UNKNOWN")
         self._update_active_metrics()
         logger.info(
-            f"Detected new incident '{incident.incident_id}' (severity: {alert.severity.value})."
+            f"Detected new incident '{incident.incident_id}' (severity: {sanitized_alert.severity.value})."
         )
         return saved
 

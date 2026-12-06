@@ -8,7 +8,11 @@ import urllib.error
 import urllib.request
 from devops_ai.core.config import get_settings, validate_http_url
 from devops_ai.core.exceptions import LLMProviderError
-from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_credentials
+from devops_ai.core.logging import (
+    get_logger,
+    redact_configured_secrets,
+    redact_url_credentials,
+)
 from devops_ai.llm.base import BaseLLMProvider
 
 logger = get_logger("llm.ollama")
@@ -24,10 +28,16 @@ class OllamaProvider(BaseLLMProvider):
         timeout: Optional[float] = None,
     ) -> None:
         settings = get_settings()
-        self._model = model or settings.ollama_model
+        effective_model = model if model is not None else settings.ollama_model
+        if not effective_model or not str(effective_model).strip():
+            raise ValueError("Ollama model name must not be blank.")
+        self._model = str(effective_model).strip()
         raw_host = host if host is not None else settings.ollama_host
         self._host = validate_http_url(raw_host, label="Ollama host")
-        self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
+        effective_timeout = float(timeout if timeout is not None else settings.llm_timeout_seconds)
+        if effective_timeout <= 0:
+            raise ValueError(f"Ollama timeout must be positive (> 0), got {effective_timeout}")
+        self._timeout = effective_timeout
 
     @property
     def provider_name(self) -> str:
@@ -46,16 +56,7 @@ class OllamaProvider(BaseLLMProvider):
 
     def _sanitize_message(self, message: str) -> str:
         """Scrub potential credentials, URL userinfo, or sensitive tokens from error strings."""
-        sanitized = _scrub_secrets(message)
-        try:
-            settings = get_settings()
-            if settings.google_api_key:
-                raw = settings.google_api_key.get_secret_value()
-                if raw and raw in sanitized:
-                    sanitized = sanitized.replace(raw, "[REDACTED_API_KEY]")
-            return sanitized
-        except Exception:
-            return sanitized
+        return redact_configured_secrets(message, settings_getter=get_settings)
 
     def generate(
         self,
@@ -77,6 +78,7 @@ class OllamaProvider(BaseLLMProvider):
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
+        client: Any = None
         try:
             client = ollama.Client(host=self._host, timeout=self._timeout)
             safe_host = redact_url_credentials(self._host)
@@ -100,13 +102,21 @@ class OllamaProvider(BaseLLMProvider):
                 f"Ollama generation failed at '{safe_host}' with model '{self._model}': {sanitized_err}",
                 provider="ollama",
             ) from None
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def get_installed_models(self, check_timeout: float = 3.0) -> List[str]:
         """Fetch list of installed models from Ollama daemon via /api/tags."""
         url = f"{self._host}/api/tags"
+        effective_timeout = min(self._timeout, check_timeout)
         req = urllib.request.Request(url, headers={"User-Agent": "devops-ai"})
         try:
-            with urllib.request.urlopen(req, timeout=check_timeout) as resp:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
                 if resp.status != 200:
                     return []
                 data = json.loads(resp.read().decode("utf-8"))

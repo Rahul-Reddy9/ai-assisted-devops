@@ -21,9 +21,10 @@ from devops_ai.core.exceptions import (
     IncidentNotFoundError,
     RepositoryLockError,
 )
-from devops_ai.core.file_io import atomic_write_text
+from devops_ai.core.file_io import atomic_write_text, restrict_file_permissions
 from devops_ai.core.logging import get_logger
-from devops_ai.incident.models import Incident, IncidentStatus, Severity
+from devops_ai.incident.correlator import normalize_timestamp
+from devops_ai.incident.models import Category, Incident, IncidentStatus, Severity
 
 logger = get_logger("incident.repository")
 
@@ -106,6 +107,7 @@ class IncidentRepository:
                         os.fsync(f.fileno())
             except OSError:
                 pass
+        restrict_file_permissions(self.lock_file)
 
     @contextmanager
     def _file_lock(self, timeout: float = 5.0) -> Generator[str, None, None]:
@@ -218,6 +220,7 @@ class IncidentRepository:
                     if isinstance(data, dict):
                         # Restore primary file from valid backup
                         atomic_write_text(self.primary_file, bak_raw, force=True)
+                        restrict_file_permissions(self.primary_file)
                         logger.warning(
                             f"Successfully recovered {len(data)} incident records from backup."
                         )
@@ -239,11 +242,13 @@ class IncidentRepository:
                 existing = self.primary_file.read_text(encoding="utf-8")
                 if existing.strip():
                     atomic_write_text(self.backup_file, existing, force=True)
+                    restrict_file_permissions(self.backup_file)
             except OSError as e:
                 logger.debug(f"Failed to update backup file before save: {e}")
 
         # Atomically replace primary store
         atomic_write_text(self.primary_file, content, force=True)
+        restrict_file_permissions(self.primary_file)
 
     def save(self, incident: Incident) -> Incident:
         """Persist or update an incident record with optimistic concurrency validation."""
@@ -291,8 +296,14 @@ class IncidentRepository:
         severity: Optional[Severity] = None,
         active_only: bool = False,
         limit: int = 100,
+        category: Optional[Category] = None,
+        offset: int = 0,
     ) -> List[Incident]:
-        """Query stored incidents filtered by status, severity, or activity."""
+        """Query stored incidents filtered by status, severity, category, or activity."""
+        if limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        if limit == 0:
+            return []
         with self._in_memory_lock, self._file_lock():
             data = self._read_data_unlocked()
             results: List[Incident] = []
@@ -304,6 +315,8 @@ class IncidentRepository:
                         continue
                     if severity and inc.severity != severity:
                         continue
+                    if category and inc.category != category:
+                        continue
                     if active_only and inc.status in (
                         IncidentStatus.RESOLVED,
                         IncidentStatus.CLOSED,
@@ -313,9 +326,10 @@ class IncidentRepository:
                 except Exception as e:
                     logger.debug(f"Skipping malformed incident record in list_all: {e}")
 
-            # Sort chronologically (most recently updated first)
-            results.sort(key=lambda x: x.updated_at, reverse=True)
-            return results[:limit]
+            # Sort chronologically (most recently updated first) with UTC normalization
+            results.sort(key=lambda x: normalize_timestamp(x.updated_at), reverse=True)
+            safe_offset = max(0, offset)
+            return results[safe_offset : safe_offset + limit]
 
     def delete(self, incident_id: str) -> bool:
         """Delete an incident record from storage."""

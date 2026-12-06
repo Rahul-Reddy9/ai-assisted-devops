@@ -132,6 +132,6 @@ def cancel_job(
         detail=f"status={updated['status']} cancel_requested={bool(updated['cancel_requested'])}",
         client_ip=get_client_ip(request),
     )
-    if updated["status"] == "running":
+    if updated["status"] in ("queued", "running"):
         response.status_code = 202
     return _row_to_job_response(updated)

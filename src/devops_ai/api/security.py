@@ -6,6 +6,7 @@ import base64
 from collections import OrderedDict, deque
 import hashlib
 import hmac
+import math
 import os
 from pathlib import Path
 import re
@@ -496,11 +497,13 @@ def sanitize_error_message(message: str) -> str:
 
 
 def sanitize_job_value(value: Any, key_hint: str = "") -> Any:
-    """Recursively scrub secrets and redact embedded URL credentials before DB persistence."""
-    lowered_key = key_hint.lower()
+    """Recursively scrub secrets and non-finite floats before JSON DB persistence."""
+    lowered_key = key_hint.lower().replace("-", "_")
     if lowered_key and any(marker in lowered_key for marker in _SENSITIVE_KEY_MARKERS):
         return "[REDACTED]"
 
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {str(k): sanitize_job_value(v, key_hint=str(k)) for k, v in value.items()}
     if isinstance(value, list):

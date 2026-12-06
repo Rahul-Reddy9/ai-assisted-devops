@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import uuid
 
 from devops_ai.core.config import get_settings
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import get_logger, scrub_data_structure, scrub_secrets
 from devops_ai.incident.models import (
     Alert,
     AlertSource,
@@ -62,6 +62,18 @@ _VALID_QUALIFIERS = {
     "staging",
     "dev",
 }
+
+
+def sanitize_alert(alert: Alert) -> Alert:
+    """Return a copy of Alert with secrets scrubbed from identifiers, component, message, and raw_data."""
+    return alert.model_copy(
+        update={
+            "alert_id": scrub_secrets(alert.alert_id),
+            "component": scrub_secrets(alert.component),
+            "message": scrub_secrets(alert.message),
+            "raw_data": scrub_data_structure(alert.raw_data),
+        }
+    )
 
 
 def normalize_timestamp(dt: Union[datetime.datetime, str, Any]) -> datetime.datetime:
@@ -298,33 +310,36 @@ class IncidentCorrelator:
 
     def _merge_alert_into_incident(self, incident: Incident, alert: Alert) -> None:
         """Merge an incoming alert into an existing incident, updating evidence and timeline."""
+        sanitized_alert = sanitize_alert(alert)
+        sanitized_message = sanitized_alert.message
+
         # Check for duplicate alert
         is_duplicate = False
         for existing in incident.alerts:
-            if existing.fingerprint == alert.fingerprint:
-                existing.recurrence_count += alert.recurrence_count
+            if existing.fingerprint == sanitized_alert.fingerprint:
+                existing.recurrence_count += sanitized_alert.recurrence_count
                 is_duplicate = True
                 break
 
         if not is_duplicate:
-            incident.alerts.append(alert)
+            incident.alerts.append(sanitized_alert)
 
         # Update affected components
-        if alert.component not in incident.components_affected:
-            incident.components_affected.append(alert.component)
+        if sanitized_alert.component not in incident.components_affected:
+            incident.components_affected.append(sanitized_alert.component)
 
         # Update evidence bundle without duplicating identical catalog entries
-        self._add_alert_to_evidence(incident.evidence, alert)
+        self._add_alert_to_evidence(incident.evidence, sanitized_alert)
 
         # Append timeline entry
-        norm_ts = normalize_timestamp(alert.timestamp)
+        norm_ts = normalize_timestamp(sanitized_alert.timestamp)
         incident.timeline.append(
             TimelineEntry(
                 timestamp=norm_ts,
-                source=alert.source,
-                component=alert.component,
-                event=f"Correlated alert: {alert.message}",
-                severity=alert.severity,
+                source=sanitized_alert.source,
+                component=sanitized_alert.component,
+                event=f"Correlated alert: {sanitized_message}",
+                severity=sanitized_alert.severity,
             )
         )
 
@@ -340,8 +355,8 @@ class IncidentCorrelator:
 
         # Escalate severity if incoming alert is higher
         sev_rank = ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
-        if sev_rank.index(alert.severity.value) > sev_rank.index(incident.severity.value):
-            incident.severity = alert.severity
+        if sev_rank.index(sanitized_alert.severity.value) > sev_rank.index(incident.severity.value):
+            incident.severity = sanitized_alert.severity
 
         inc_ts = normalize_timestamp(incident.updated_at)
         incident.updated_at = max(inc_ts, norm_ts)
@@ -354,27 +369,30 @@ class IncidentCorrelator:
         rand_id = uuid.uuid4().hex[:6].upper()
         incident_id = f"INC-{ts_str}-{rand_id}"
 
+        sanitized_alert = sanitize_alert(alert)
+        sanitized_message = sanitized_alert.message
+
         evidence = CorrelatedEvidence()
-        self._add_alert_to_evidence(evidence, alert)
+        self._add_alert_to_evidence(evidence, sanitized_alert)
 
         return Incident(
             incident_id=incident_id,
             version=1,
-            title=f"Incident in {alert.component}: {alert.message[:75]}",
+            title=f"Incident in {sanitized_alert.component}: {sanitized_message[:75]}",
             category=Category.UNKNOWN,
-            severity=alert.severity,
+            severity=sanitized_alert.severity,
             status=IncidentStatus.DETECTED,
             created_at=alert_ts,
             updated_at=alert_ts,
-            components_affected=[alert.component],
-            alerts=[alert],
+            components_affected=[sanitized_alert.component],
+            alerts=[sanitized_alert],
             timeline=[
                 TimelineEntry(
                     timestamp=alert_ts,
-                    source=alert.source,
-                    component=alert.component,
-                    event=f"Initial alert: {alert.message}",
-                    severity=alert.severity,
+                    source=sanitized_alert.source,
+                    component=sanitized_alert.component,
+                    event=f"Initial alert: {sanitized_message}",
+                    severity=sanitized_alert.severity,
                 )
             ],
             evidence=evidence,
@@ -382,6 +400,7 @@ class IncidentCorrelator:
 
     def _add_alert_to_evidence(self, evidence: CorrelatedEvidence, alert: Alert) -> None:
         """Ingest alert payload into evidence catalog and specialized sub-collections."""
+        alert = sanitize_alert(alert)
         source_prefix = {
             AlertSource.LOGS: "LOG",
             AlertSource.METRICS: "METRIC",

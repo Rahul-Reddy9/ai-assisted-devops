@@ -22,7 +22,7 @@ from devops_ai.agents.models import (
 )
 from devops_ai.core.config import Settings, get_settings
 from devops_ai.core.exceptions import CurrencyMismatchError, FinOpsAdvisoryError, LLMProviderError
-from devops_ai.core.logging import get_logger
+from devops_ai.core.logging import get_logger, scrub_data_structure, scrub_secrets
 from devops_ai.finops.models import (
     AnomalySummary,
     CostSummary,
@@ -100,9 +100,42 @@ class FinOpsAgent(BaseAgent):
             model=mod,
         )
         self.offline = offline
-        self._current_plan: List[str] = []
-        self._findings: List[Dict[str, Any]] = []
-        self._extracted_costs: Dict[str, Any] = {}
+
+    @property
+    def _current_plan(self) -> List[str]:
+        plan = getattr(self._thread_state, "current_plan", None)
+        if plan is None:
+            plan = []
+            self._thread_state.current_plan = plan
+        return plan
+
+    @_current_plan.setter
+    def _current_plan(self, value: List[str]) -> None:
+        self._thread_state.current_plan = list(value)
+
+    @property
+    def _findings(self) -> List[Dict[str, Any]]:
+        findings = getattr(self._thread_state, "findings", None)
+        if findings is None:
+            findings = []
+            self._thread_state.findings = findings
+        return findings
+
+    @_findings.setter
+    def _findings(self, value: List[Dict[str, Any]]) -> None:
+        self._thread_state.findings = list(value)
+
+    @property
+    def _extracted_costs(self) -> Dict[str, Any]:
+        costs = getattr(self._thread_state, "extracted_costs", None)
+        if costs is None:
+            costs = {}
+            self._thread_state.extracted_costs = costs
+        return costs
+
+    @_extracted_costs.setter
+    def _extracted_costs(self, value: Dict[str, Any]) -> None:
+        self._thread_state.extracted_costs = dict(value)
 
     def _detect_base_currency(self, ctx_data: Dict[str, Any]) -> str:
         """Detect and validate unified currency across all contextual FinOps summaries (F-03)."""
@@ -187,7 +220,7 @@ class FinOpsAgent(BaseAgent):
                 )
         except (LLMProviderError, Exception) as e:
             self.logger.warning(
-                f"LLM plan generation unavailable ({e}); adopting deterministic fallback plan"
+                f"LLM plan generation unavailable ({scrub_secrets(str(e))}); adopting deterministic fallback plan"
             )
             self._current_plan = self._deterministic_plan(
                 has_anomalies, has_optimizations, has_forecast, has_cost
@@ -370,7 +403,7 @@ class FinOpsAgent(BaseAgent):
                 synthesis_mode = self.provider_name
             except Exception as e:
                 self.logger.warning(
-                    f"LLM advisory synthesis failed ({e}); falling back to deterministic synthesizer"
+                    f"LLM advisory synthesis failed ({scrub_secrets(str(e))}); falling back to deterministic synthesizer"
                 )
                 report = None
 
@@ -403,17 +436,19 @@ class FinOpsAgent(BaseAgent):
             else:
                 record_finops_anomaly_identified("MEDIUM")
 
+        scrubbed_findings = scrub_data_structure(list(self._findings))
+        scrubbed_report = scrub_data_structure(report.model_dump(mode="json"))
         return AgentResult(
             task_id=task.task_id,
             agent_id=self.agent_id,
             agent_name=self.name,
             status=AgentStatus.COMPLETED,
-            summary=report.executive_summary,
-            findings=self._findings,
+            summary=scrub_secrets(report.executive_summary),
+            findings=scrubbed_findings,
             steps=list(context.history),
             duration_seconds=round(duration, 3),
             metadata={
-                "report": report.model_dump(mode="json"),
+                "report": scrubbed_report,
                 "total_monthly_savings": report.total_monthly_savings,
                 "guaranteed_monthly_savings": report.guaranteed_monthly_savings,
                 "estimated_monthly_savings": report.estimated_monthly_savings,

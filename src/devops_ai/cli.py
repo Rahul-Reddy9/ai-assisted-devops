@@ -8,7 +8,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import sys
 import time
 from typing import Dict, Optional
@@ -35,7 +34,12 @@ from devops_ai.core.exceptions import (
     OptimizationError,
     RepositoryLockError,
 )
-from devops_ai.core.logging import setup_logging
+from devops_ai.core.logging import (
+    redact_configured_secrets,
+    redact_url_credentials,
+    scrub_configured_data_structure,
+    setup_logging,
+)
 from devops_ai.generators.dockerfile import DockerfileGenerator
 from devops_ai.generators.k8s_manifest import K8sManifestGenerator
 from devops_ai.incident import (
@@ -122,18 +126,8 @@ console = Console()
 
 
 def _sanitize_cli_text(text: str) -> str:
-    """Best-effort redaction of API keys before terminal display."""
-    try:
-        settings = get_settings()
-        sanitized = text
-        if settings.google_api_key:
-            raw = settings.google_api_key.get_secret_value()
-            if raw and raw in sanitized:
-                sanitized = sanitized.replace(raw, "[REDACTED_API_KEY]")
-        sanitized = re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", sanitized)
-        return sanitized
-    except Exception:
-        return re.sub(r"AIza[0-9A-Za-z-_]{20,}", "[REDACTED_API_KEY]", text)
+    """Best-effort redaction of API keys, tokens, passwords, and URL credentials before terminal display."""
+    return redact_configured_secrets(text, settings_getter=get_settings)
 
 
 def version_callback(value: bool):
@@ -230,7 +224,7 @@ def check_provider(
                     )
                 )
         else:
-            endpoint = llm.host or "unknown"
+            endpoint = redact_url_credentials(llm.host) if llm.host else "unknown"
             if is_healthy:
                 if verify_remote:
                     from devops_ai.llm.ollama_provider import OllamaProvider
@@ -334,6 +328,15 @@ def generate_dockerfile_cmd(
             )
             raise typer.Exit(code=2)
 
+        if timeout is not None and timeout <= 0:
+            console.print(
+                Panel(
+                    "[bold red]Timeout must be a positive number of seconds.[/bold red]",
+                    title="Input Error",
+                )
+            )
+            raise typer.Exit(code=2)
+
         generator = DockerfileGenerator()
         result = generator.generate(
             language=language,
@@ -421,6 +424,15 @@ def generate_k8s_cmd(
             console.print(
                 Panel(
                     f"[bold red]Port must be between 1 and 65535, got {port}.[/bold red]",
+                    title="Input Error",
+                )
+            )
+            raise typer.Exit(code=2)
+
+        if timeout is not None and timeout <= 0:
+            console.print(
+                Panel(
+                    "[bold red]Timeout must be a positive number of seconds.[/bold red]",
                     title="Input Error",
                 )
             )
@@ -1006,16 +1018,23 @@ def incident_list(
                 )
                 raise typer.Exit(code=2)
 
+        if limit < 1:
+            console.print(
+                Panel(
+                    f"[bold red]Invalid limit: {limit}. Must be >= 1.[/bold red]",
+                    title="Input Error",
+                )
+            )
+            raise typer.Exit(code=2)
+
         repo = IncidentRepository()
         incidents = repo.list_all(
             status=status_filter,
             severity=severity_filter,
+            category=category_filter,
             active_only=active_only,
             limit=limit,
         )
-
-        if category_filter:
-            incidents = [inc for inc in incidents if inc.category == category_filter]
 
         if json_output:
             raw_list = [json.loads(IncidentReporter.render_json(inc)) for inc in incidents]
@@ -1054,15 +1073,18 @@ def incident_list(
                 if inc.status == IncidentStatus.RESOLVED
                 else ("dim green" if inc.status == IncidentStatus.CLOSED else "yellow")
             )
-            comps = ", ".join(inc.components_affected) or "None"
+            from devops_ai.incident.repository import normalize_timestamp
+
+            comps = _sanitize_cli_text(", ".join(inc.components_affected) or "None")
+            updated_utc = normalize_timestamp(inc.updated_at).strftime("%Y-%m-%d %H:%M:%S")
             table.add_row(
-                escape(inc.incident_id),
+                escape(_sanitize_cli_text(inc.incident_id)),
                 f"[{sev_col}]{escape(inc.severity.value)}[/{sev_col}]",
                 f"[{stat_col}]{escape(inc.status.value)}[/{stat_col}]",
                 escape(inc.category.value),
                 escape(_sanitize_cli_text(inc.title)),
                 escape(comps),
-                escape(inc.updated_at.strftime("%Y-%m-%d %H:%M:%S")),
+                escape(updated_utc),
             )
 
         console.print(table)
@@ -1334,18 +1356,21 @@ def incident_rca(
         saved = repo.save(analyzed)
 
         if json_output:
-            rca_payload = {
-                "incident_id": saved.incident_id,
-                "status": saved.status.value,
-                "root_cause": saved.root_cause.model_dump(mode="json")
-                if saved.root_cause
-                else None,
-                "alternative_hypotheses": [
-                    h.model_dump(mode="json") for h in saved.alternative_hypotheses
-                ],
-                "recommendations": [r.model_dump(mode="json") for r in saved.recommendations],
-            }
-            print(json.dumps(rca_payload, indent=2))
+            rca_payload = scrub_configured_data_structure(
+                {
+                    "incident_id": saved.incident_id,
+                    "status": saved.status.value,
+                    "root_cause": saved.root_cause.model_dump(mode="json")
+                    if saved.root_cause
+                    else None,
+                    "alternative_hypotheses": [
+                        h.model_dump(mode="json") for h in saved.alternative_hypotheses
+                    ],
+                    "recommendations": [r.model_dump(mode="json") for r in saved.recommendations],
+                },
+                settings_getter=get_settings,
+            )
+            print(json.dumps(rca_payload, indent=2, default=str))
         else:
             if saved.root_cause:
                 rc = saved.root_cause

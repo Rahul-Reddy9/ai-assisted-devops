@@ -17,9 +17,12 @@ from devops_ai.core.exceptions import (
     ConcurrencyConflictError,
     DevOpsAIError,
 )
-from devops_ai.core.logging import _scrub_secrets, get_logger
+from devops_ai.core.logging import get_logger
 
 logger = get_logger("api.jobs")
+
+MAX_JOB_JSON_CHARS = 262_144
+MAX_JOB_ERROR_CHARS = 4096
 
 
 class JobCancelledException(DevOpsAIError):
@@ -92,9 +95,10 @@ class _ManagedJobHandle:
 class JobManager:
     """Bounded worker pool coordinating queued/running jobs and atomic SQLite state transitions.
 
-    Note: Python ThreadPoolExecutor threads cannot be forcibly terminated; running jobs cooperate
-    via JobContext.cancel_event and remaining_seconds(), while monotonic SQLite guards ensure
-    terminal states (succeeded, failed, cancelled) remain strictly immutable.
+    Note: Python ThreadPoolExecutor threads cannot forcibly interrupt blocking synchronous HTTP/SDK
+    reads (e.g. inside Ollama or Gemini clients); running jobs cooperate via JobContext.cancel_event
+    and remaining_seconds() between execution stages while socket waits rely on configured provider
+    timeouts. Monotonic SQLite guards ensure terminal states remain strictly immutable.
     """
 
     def __init__(
@@ -147,7 +151,12 @@ class JobManager:
             else self.default_queue_timeout_seconds
         )
         safe_payload = sanitize_job_value(payload or {})
-        payload_json = json.dumps(safe_payload, default=str)
+        payload_json = json.dumps(safe_payload, default=str, allow_nan=False)
+        if len(payload_json) > MAX_JOB_JSON_CHARS:
+            raise DevOpsAIError(
+                f"Job payload JSON ({len(payload_json)} chars) exceeds maximum allowed limit ({MAX_JOB_JSON_CHARS} chars)",
+                code="JOB_PAYLOAD_TOO_LARGE",
+            )
 
         with self._lock:
             if self._shutdown:
@@ -245,6 +254,7 @@ class JobManager:
                 result_json=None,
                 error_message="Job cancelled before work began",
                 finished_at=utcnow_iso(),
+                cancelled=True,
             )
             with self._lock:
                 self._handles.pop(job_id, None)
@@ -264,12 +274,18 @@ class JobManager:
 
         try:
             raw_result = fn(ctx)
+            ctx.check_cancelled()
             sanitized_result = sanitize_job_value(raw_result)
             result_json = (
-                json.dumps(sanitized_result, default=str)
+                json.dumps(sanitized_result, default=str, allow_nan=False)
                 if sanitized_result is not None
                 else "null"
             )
+            if len(result_json) > MAX_JOB_JSON_CHARS:
+                raise DevOpsAIError(
+                    f"Job result JSON ({len(result_json)} chars) exceeds maximum allowed limit ({MAX_JOB_JSON_CHARS} chars)",
+                    code="JOB_RESULT_TOO_LARGE",
+                )
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=True,
@@ -278,15 +294,17 @@ class JobManager:
                 finished_at=utcnow_iso(),
             )
         except JobCancelledException as exc:
+            err_msg = sanitize_error_message(str(exc))[:MAX_JOB_ERROR_CHARS]
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=False,
                 result_json=None,
-                error_message=_scrub_secrets(str(exc)),
+                error_message=err_msg,
                 finished_at=utcnow_iso(),
+                cancelled=True,
             )
         except Exception as exc:
-            scrubbed = sanitize_error_message(str(exc))
+            scrubbed = sanitize_error_message(str(exc))[:MAX_JOB_ERROR_CHARS]
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=False,
@@ -325,10 +343,7 @@ class JobManager:
         updated = self.repo.mark_cancel_requested_running(job_id)
         if updated is None:
             raise JobNotFoundError(job_id)
-        if (
-            updated["status"] in ("succeeded", "failed", "cancelled")
-            and int(updated["cancel_requested"]) == 0
-        ):
+        if updated["status"] in ("succeeded", "failed", "cancelled"):
             raise ConcurrencyConflictError(job_id, expected=0, actual=1)
         return updated
 
@@ -336,13 +351,21 @@ class JobManager:
         """Cancel queued work, signal active jobs, stop timers, and shut down pool."""
         with self._lock:
             self._shutdown = True
-            handles = list(self._handles.values())
-        for handle in handles:
+            items = list(self._handles.items())
+        for job_id, handle in items:
             if handle.queue_timer is not None:
                 handle.queue_timer.cancel()
             if handle.exec_timer is not None:
                 handle.exec_timer.cancel()
             handle.ctx.cancel_event.set()
-            if handle.future is not None:
-                handle.future.cancel()
+            if handle.future is not None and handle.future.cancel():
+                try:
+                    self.repo.mark_cancelled_queued(job_id, utcnow_iso())
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.repo.mark_cancel_requested_running(job_id)
+                except Exception:
+                    pass
         self._executor.shutdown(wait=wait, cancel_futures=True)
