@@ -10,6 +10,7 @@ import {
   makeSyntheticMetricsSummary,
   makeSyntheticTimeseries,
 } from "../../test/observabilityFixtures";
+import { makeSyntheticIncidentList } from "../../test/incidentFixtures";
 import { makeSyntheticHealthDetails, makeSyntheticJobList } from "../../test/overviewFixtures";
 
 function renderAppAt(initialPath: string) {
@@ -65,6 +66,11 @@ function mockAuthenticatedApi(userPayload: {
     if (input.startsWith("/api/v1/jobs")) {
       return Promise.resolve(
         new Response(JSON.stringify(makeSyntheticJobList()), { status: 200 }),
+      );
+    }
+    if (input.startsWith("/api/v1/incidents")) {
+      return Promise.resolve(
+        new Response(JSON.stringify(makeSyntheticIncidentList()), { status: 200 }),
       );
     }
     return Promise.resolve(new Response("Not found", { status: 404 }));
@@ -147,6 +153,12 @@ describe("AppShell and protected routing", () => {
     await user.click(screen.getByRole("link", { name: "Incidents" }));
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Incidents" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("heading", { name: "Incident Queue" })).toBeInTheDocument();
+
+    await user.click(within(primaryNav).getByRole("link", { name: "FinOps" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "FinOps" })).toBeInTheDocument();
     });
     expect(screen.getByText(/Not implemented · Target/i)).toBeInTheDocument();
 

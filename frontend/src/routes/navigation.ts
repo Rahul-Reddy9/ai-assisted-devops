@@ -29,12 +29,17 @@ export const NAV_ROUTES: NavRouteItem[] = [
   {
     path: "/incidents",
     label: "Incidents",
-    shortDescription: "Alert correlation, deterministic Tier 1 findings, and AI root cause analysis.",
+    shortDescription:
+      "Operational incident triage, root-cause inspection, evidence review, and lifecycle management.",
     icon: "incidents",
-    stageLabel: "Stage 9.4.3",
+    stageLabel: "Stage 9.5.3",
     plannedEndpoints: [
-      "Planned: /api/v1/incidents (not implemented on backend yet)",
-      "Planned: /api/v1/incidents/{id}/analyze",
+      "GET /api/v1/incidents",
+      "GET /api/v1/incidents/{id}",
+      "GET /api/v1/incidents/{id}/evidence",
+      "POST /api/v1/incidents/{id}/acknowledge",
+      "PATCH /api/v1/incidents/{id}",
+      "POST /api/v1/incidents/{id}/resolve",
     ],
   },
   {

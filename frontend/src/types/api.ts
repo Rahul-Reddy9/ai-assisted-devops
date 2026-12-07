@@ -225,3 +225,160 @@ export interface JobListResponse {
   limit: number;
   offset: number;
 }
+
+export type IncidentStatus =
+  | "DETECTED"
+  | "CORRELATED"
+  | "INVESTIGATING"
+  | "ANALYZED"
+  | "RESOLVED"
+  | "CLOSED";
+
+export type IncidentSeverity = "INFO" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export type IncidentCategory =
+  | "INFRASTRUCTURE"
+  | "CONTAINER"
+  | "APPLICATION"
+  | "NETWORK"
+  | "PROVIDER"
+  | "UNKNOWN";
+
+export type IncidentSource =
+  | "LOGS"
+  | "METRICS"
+  | "HEALTH_PROBE"
+  | "DOCKER"
+  | "KUBERNETES"
+  | "MANUAL";
+
+export type IncidentSortField = "updated_at" | "created_at" | "severity" | "status";
+
+export type SortOrder = "asc" | "desc";
+
+export type RecommendationRiskLevel = "SAFE" | "MODERATE" | "DANGEROUS";
+
+export interface IncidentSummaryItem {
+  incident_id: string;
+  version: number;
+  title: string;
+  category: IncidentCategory;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  components_affected: string[];
+  sources: IncidentSource[];
+  created_at: string;
+  updated_at: string;
+  acknowledged_by: string | null;
+  acknowledged_at: string | null;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  closed_by: string | null;
+  closed_at: string | null;
+}
+
+export interface IncidentListResponse {
+  items: IncidentSummaryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface IncidentTimelineEntry {
+  timestamp: string;
+  source: IncidentSource;
+  component: string;
+  event: string;
+  severity: IncidentSeverity;
+}
+
+export interface IncidentStatusHistoryEntry {
+  id: number;
+  from_status: IncidentStatus | null;
+  to_status: IncidentStatus;
+  action: string;
+  actor_username: string;
+  note: string | null;
+  changed_at: string;
+}
+
+export interface IncidentRootCauseHypothesis {
+  title: string;
+  description: string;
+  confidence: number;
+  tier: string;
+  evidence_refs: string[];
+  supporting_evidence: string[];
+  inferred_explanations: string[];
+  contradicting_evidence: string[];
+  is_confirmed: boolean;
+  is_unsupported: boolean;
+}
+
+export interface IncidentRecommendation {
+  action_id: string;
+  title: string;
+  description: string;
+  action_type: string;
+  risk_level: RecommendationRiskLevel;
+  command: string | null;
+  verification_step: string;
+  advisory_warning: string;
+}
+
+export interface IncidentCorrelationSummary {
+  alert_count: number;
+  unique_fingerprints: number;
+  cascading_failure: boolean;
+  cascade_chain: string[];
+  root_cause_precedence: unknown;
+}
+
+export interface IncidentDetailResponse extends IncidentSummaryItem {
+  description: string;
+  detected_at: string;
+  resolution_notes: string | null;
+  correlation: IncidentCorrelationSummary;
+  root_cause: IncidentRootCauseHypothesis | null;
+  alternative_hypotheses: IncidentRootCauseHypothesis[];
+  recommendations: IncidentRecommendation[];
+  evidence_refs: string[];
+  related_incidents: string[];
+  timeline: IncidentTimelineEntry[];
+  status_history: IncidentStatusHistoryEntry[];
+}
+
+export interface IncidentEvidenceCatalogItem {
+  evidence_id: string;
+  summary: string;
+}
+
+export interface IncidentEvidenceResponse {
+  incident_id: string;
+  has_evidence: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  catalog_entries: IncidentEvidenceCatalogItem[];
+  log_snippets: string[];
+  metric_anomalies: Record<string, number>;
+  container_states: Record<string, unknown>[];
+  k8s_events: Record<string, unknown>[];
+  probe_failures: Record<string, unknown>[];
+}
+
+export interface AcknowledgeIncidentRequest {
+  note?: string | null;
+  expected_version?: number | null;
+}
+
+export interface UpdateIncidentStatusRequest {
+  status: IncidentStatus;
+  note?: string | null;
+  expected_version?: number | null;
+}
+
+export interface ResolveIncidentRequest {
+  resolution_summary?: string | null;
+  expected_version?: number | null;
+}

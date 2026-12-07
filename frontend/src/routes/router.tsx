@@ -4,6 +4,7 @@ import { ProtectedRoute } from "../app/ProtectedRoute";
 import { AppShell } from "../components/layout/AppShell";
 import { CiCdPage } from "../pages/CiCdPage";
 import { FinOpsPage } from "../pages/FinOpsPage";
+import { IncidentDetailPage } from "../pages/IncidentDetailPage";
 import { IncidentsPage } from "../pages/IncidentsPage";
 import { IntegrationsPage } from "../pages/IntegrationsPage";
 import { LoginPage } from "../pages/LoginPage";
@@ -23,6 +24,7 @@ export function AppRoutes() {
             <Route path="/overview" element={<OverviewPage />} />
             <Route path="/observability" element={<ObservabilityPage />} />
             <Route path="/incidents" element={<IncidentsPage />} />
+            <Route path="/incidents/:incidentId" element={<IncidentDetailPage />} />
             <Route path="/finops" element={<FinOpsPage />} />
             <Route path="/ci-cd" element={<CiCdPage />} />
             <Route path="/integrations" element={<IntegrationsPage />} />
