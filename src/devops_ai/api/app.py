@@ -35,6 +35,7 @@ from devops_ai.core.exceptions import (
     DocumentSecurityError,
     DocumentSizeLimitError,
     EmbeddingProviderError,
+    IncidentError,
     IncidentNotFoundError,
     LLMProviderError,
     ObservabilityError,
@@ -50,7 +51,12 @@ from devops_ai.observability.metrics import (
 
 logger = get_logger("api.app")
 
-_NO_STORE_PREFIXES = ("/api/v1/auth", "/api/v1/jobs", "/api/v1/health/details")
+_NO_STORE_PREFIXES = (
+    "/api/v1/auth",
+    "/api/v1/jobs",
+    "/api/v1/health/details",
+    "/api/v1/incidents",
+)
 
 
 def _resolve_route_template(request: Request) -> Optional[str]:
@@ -220,11 +226,38 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def devops_ai_error_handler(request: Request, exc: DevOpsAIError) -> JSONResponse:
         status_code = _map_devops_ai_error(exc)
         headers = {"Retry-After": "5"} if isinstance(exc, JobQueueFullError) else None
+        client_message = exc.message
+        if isinstance(exc, RepositoryLockError):
+            logger.warning(
+                "Repository lock error request_id=%s code=%s detail=%s",
+                getattr(request.state, "request_id", "unknown"),
+                exc.code,
+                _scrub_secrets(exc.message),
+            )
+            client_message = "Incident storage is temporarily busy; retry shortly."
+        elif isinstance(exc, IncidentError) and not isinstance(
+            exc, (IncidentNotFoundError, ConcurrencyConflictError)
+        ):
+            logger.error(
+                "Incident storage error request_id=%s code=%s detail=%s",
+                getattr(request.state, "request_id", "unknown"),
+                exc.code,
+                _scrub_secrets(exc.message),
+            )
+            client_message = "Incident storage operation failed."
+        elif exc.code in ("FILE_WRITE_ERROR", "FILE_ALREADY_EXISTS", "DIRECTORY_NOT_FOUND"):
+            logger.error(
+                "Storage I/O error request_id=%s code=%s detail=%s",
+                getattr(request.state, "request_id", "unknown"),
+                exc.code,
+                _scrub_secrets(exc.message),
+            )
+            client_message = "Storage operation failed."
         return _error_response(
             request=request,
             status_code=status_code,
             code=exc.code,
-            message=exc.message,
+            message=client_message,
             headers=headers,
         )
 

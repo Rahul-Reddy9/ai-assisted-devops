@@ -11,7 +11,7 @@ import random
 import socket
 import threading
 import time
-from typing import Any, Dict, Generator, List, Optional, Union
+from typing import Any, Dict, Generator, List, Optional, Set, Tuple, Union
 import uuid
 
 from devops_ai.core.config import get_settings
@@ -330,6 +330,20 @@ class IncidentRepository:
             results.sort(key=lambda x: normalize_timestamp(x.updated_at), reverse=True)
             safe_offset = max(0, offset)
             return results[safe_offset : safe_offset + limit]
+
+    def list_all_with_present_keys(self) -> Tuple[List[Incident], Set[str]]:
+        """Return all valid incidents without truncation alongside all raw keys in primary storage."""
+        with self._in_memory_lock, self._file_lock():
+            data = self._read_data_unlocked()
+            present_ids: Set[str] = {str(k) for k in data.keys()}
+            results: List[Incident] = []
+            for raw in data.values():
+                try:
+                    results.append(Incident.model_validate(raw))
+                except Exception as e:
+                    logger.debug(f"Skipping malformed incident record in full index scan: {e}")
+            results.sort(key=lambda x: normalize_timestamp(x.updated_at), reverse=True)
+            return results, present_ids
 
     def delete(self, incident_id: str) -> bool:
         """Delete an incident record from storage."""

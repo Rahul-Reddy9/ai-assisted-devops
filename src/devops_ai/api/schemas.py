@@ -352,3 +352,191 @@ class MetricsTimeseriesResponse(BaseModel):
     available: bool
     unavailable_reason: Optional[str] = None
     series: List[TimeseriesSeries]
+
+
+class IncidentSummaryItem(BaseModel):
+    """Sanitized summary item returned by GET /api/v1/incidents."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str
+    version: int
+    title: str
+    category: str
+    severity: str
+    status: str
+    components_affected: List[str]
+    sources: List[str]
+    created_at: str
+    updated_at: str
+    acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolved_at: Optional[str] = None
+    closed_by: Optional[str] = None
+    closed_at: Optional[str] = None
+
+
+class IncidentListResponse(BaseModel):
+    """Paginated incident listing response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[IncidentSummaryItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class IncidentTimelineEntryResponse(BaseModel):
+    """Sanitized operational timeline event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: str
+    source: str
+    component: str
+    event: str
+    severity: str
+
+
+class IncidentStatusHistoryEntry(BaseModel):
+    """Audit trail entry recording incident lifecycle transitions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    from_status: Optional[str] = None
+    to_status: str
+    action: str
+    actor_username: str
+    note: Optional[str] = None
+    changed_at: str
+
+
+class IncidentRootCauseResponse(BaseModel):
+    """Sanitized root-cause hypothesis summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    description: str
+    confidence: float
+    tier: str
+    evidence_refs: List[str]
+    supporting_evidence: List[str]
+    inferred_explanations: List[str]
+    contradicting_evidence: List[str]
+    is_confirmed: bool
+    is_unsupported: bool
+
+
+class IncidentRecommendationResponse(BaseModel):
+    """Sanitized advisory remediation recommendation (never executed automatically)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action_id: str
+    title: str
+    description: str
+    action_type: str
+    risk_level: str
+    command: Optional[str] = None
+    verification_step: str
+    advisory_warning: str
+
+
+class IncidentDetailResponse(BaseModel):
+    """Full sanitized incident record for GET /api/v1/incidents/{incident_id} and writes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str
+    version: int
+    title: str
+    description: str
+    category: str
+    severity: str
+    status: str
+    components_affected: List[str]
+    sources: List[str]
+    detected_at: str
+    created_at: str
+    updated_at: str
+    acknowledged_by: Optional[str] = None
+    acknowledged_at: Optional[str] = None
+    resolved_by: Optional[str] = None
+    resolved_at: Optional[str] = None
+    closed_by: Optional[str] = None
+    closed_at: Optional[str] = None
+    resolution_notes: Optional[str] = None
+    correlation: Dict[str, Any]
+    root_cause: Optional[IncidentRootCauseResponse] = None
+    alternative_hypotheses: List[IncidentRootCauseResponse] = Field(default_factory=list)
+    recommendations: List[IncidentRecommendationResponse] = Field(default_factory=list)
+    evidence_refs: List[str]
+    related_incidents: List[str]
+    timeline: List[IncidentTimelineEntryResponse]
+    status_history: List[IncidentStatusHistoryEntry]
+
+
+class IncidentEvidenceCatalogItem(BaseModel):
+    """Single bounded and secret-redacted evidence catalog entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str
+    summary: str
+
+
+class IncidentEvidenceResponse(BaseModel):
+    """Bounded and secret-redacted evidence payload for GET /api/v1/incidents/{id}/evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    incident_id: str
+    has_evidence: bool
+    total: int
+    limit: int
+    offset: int
+    catalog_entries: List[IncidentEvidenceCatalogItem]
+    log_snippets: List[str]
+    metric_anomalies: Dict[str, float]
+    container_states: List[Dict[str, Any]]
+    k8s_events: List[Dict[str, Any]]
+    probe_failures: List[Dict[str, Any]]
+
+
+class AcknowledgeIncidentRequest(BaseModel):
+    """Optional payload for POST /api/v1/incidents/{incident_id}/acknowledge."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note: Optional[str] = Field(default=None, max_length=1000)
+    expected_version: Optional[int] = Field(default=None, ge=1)
+
+
+class UpdateIncidentStatusRequest(BaseModel):
+    """Strict payload for PATCH /api/v1/incidents/{incident_id} status transitions only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[
+        "DETECTED",
+        "CORRELATED",
+        "INVESTIGATING",
+        "ANALYZED",
+        "RESOLVED",
+        "CLOSED",
+    ]
+    note: Optional[str] = Field(default=None, max_length=1000)
+    expected_version: Optional[int] = Field(default=None, ge=1)
+
+
+class ResolveIncidentRequest(BaseModel):
+    """Optional payload for POST /api/v1/incidents/{incident_id}/resolve."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolution_summary: Optional[str] = Field(default=None, max_length=2000)
+    expected_version: Optional[int] = Field(default=None, ge=1)

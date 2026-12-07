@@ -24,6 +24,22 @@ from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_creden
 
 logger = get_logger("api.security")
 
+
+class APIHTTPError(DevOpsAIError):
+    """Structured API-layer error carrying explicit HTTP status and optional headers."""
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        code: str,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
 SESSION_COOKIE_NAME = "devops_ai_session"
 ALLOWED_ROLES = frozenset({"admin", "operator", "viewer"})
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")

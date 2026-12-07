@@ -13,7 +13,12 @@ from pydantic import SecretStr
 import pytest
 
 from devops_ai.api.app import create_app
-from devops_ai.api.db import DashboardDB, JobRepository, UserRepository
+from devops_ai.api.db import (
+    LATEST_SCHEMA_VERSION,
+    DashboardDB,
+    JobRepository,
+    UserRepository,
+)
 from devops_ai.api.jobs import JobContext, JobManager, JobQueueFullError
 from devops_ai.core.config import Settings
 from devops_ai.core.exceptions import ConcurrencyConflictError, ConfigurationError
@@ -57,7 +62,7 @@ def test_sqlite_migrations_idempotent_concurrent_init_and_downgrade_guard(tmp_pa
     for t in threads:
         t.join(timeout=5.0)
     assert errors == []
-    assert db.schema_version() == 1
+    assert db.schema_version() == LATEST_SCHEMA_VERSION
 
     # Simulate newer future schema version on disk -> downgrade rejected cleanly
     conn = sqlite3.connect(str(db_path))

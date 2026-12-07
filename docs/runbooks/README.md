@@ -10,6 +10,7 @@ Operational procedures for deploying, monitoring, maintaining, and troubleshooti
 | [deployment-kubernetes.md](deployment-kubernetes.md) | Kustomize manifests, local validation, `ClusterIP` monitoring, probes, rolling updates, and single-replica constraints |
 | [operations-backup-recovery.md](operations-backup-recovery.md) | Service restarts, offline multiprocess spool compaction (`compact_multiprocess_files`), volume/PVC backup and restore, and rollbacks |
 | [troubleshooting-and-security.md](troubleshooting-and-security.md) | Health/readiness triage, probe backoff diagnostics, credential rotation, network isolation, and documented security limitations |
+| [../api-incidents.md](../api-incidents.md) | Incident Management REST API (`/api/v1/incidents`) reference, RBAC matrix, lifecycle transitions, pagination, and local testing |
 
 ## Service Endpoints & Telemetry Quick Reference
 

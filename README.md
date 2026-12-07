@@ -337,6 +337,9 @@ DevOps AI provides an autonomous two-tier incident investigation and remediation
 - Models are strictly instructed to treat evidence as passive data and ignore any embedded directives or instruction overrides.
 - Automated secret scrubbing sanitizes API keys, passwords, and bearer tokens across prompts, outputs, logs, and diagnostic metadata.
 
+### Dashboard Incident Management API (`/api/v1/incidents`)
+Authenticated REST endpoints for listing, inspecting, acknowledging, transitioning, resolving, and reading redacted evidence for operational incidents—sharing the same `IncidentRepository` store as the CLI—are documented in [docs/api-incidents.md](docs/api-incidents.md) (and exposed dynamically via `/api/v1/openapi.json` outside production).
+
 ---
 
 ## AI Agent Architecture & Multi-Agent Orchestration (Phase 5)

@@ -4,10 +4,11 @@
 
 from fastapi import APIRouter
 
-from devops_ai.api.routes import auth, health, jobs, metrics
+from devops_ai.api.routes import auth, health, incidents, jobs, metrics
 
 v1_router = APIRouter(prefix="/api/v1")
 v1_router.include_router(health.router)
 v1_router.include_router(auth.router)
 v1_router.include_router(jobs.router)
 v1_router.include_router(metrics.router)
+v1_router.include_router(incidents.router)

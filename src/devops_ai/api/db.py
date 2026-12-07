@@ -104,8 +104,51 @@ CREATE TABLE audit_logs (
 CREATE INDEX idx_audit_logs_created ON audit_logs (created_at DESC);
 """
 
+_MIGRATION_V002_SQL = """
+CREATE TABLE incidents (
+    incident_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('DETECTED', 'CORRELATED', 'INVESTIGATING', 'ANALYZED', 'RESOLVED', 'CLOSED')
+    ),
+    components_json TEXT NOT NULL DEFAULT '[]',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    acknowledged_by TEXT,
+    acknowledged_at TEXT,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    closed_by TEXT,
+    closed_at TEXT,
+    synced_at TEXT NOT NULL
+);
+CREATE INDEX idx_incidents_status_sev_upd ON incidents (status, severity, updated_at DESC);
+CREATE INDEX idx_incidents_updated ON incidents (updated_at DESC, incident_id ASC);
+CREATE INDEX idx_incidents_created ON incidents (created_at DESC, incident_id ASC);
+CREATE INDEX idx_incidents_category ON incidents (category);
+
+CREATE TABLE incident_status_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id TEXT NOT NULL REFERENCES incidents(incident_id) ON DELETE CASCADE,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor_user_id TEXT,
+    actor_username TEXT NOT NULL,
+    note TEXT,
+    request_id TEXT,
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX idx_incident_history_inc_ts ON incident_status_history (incident_id, changed_at DESC, id DESC);
+"""
+
 MIGRATIONS: List[Tuple[int, str, str]] = [
     (1, "v001_initial_dashboard_schema", _MIGRATION_V001_SQL),
+    (2, "v002_incident_index_and_lifecycle", _MIGRATION_V002_SQL),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -140,7 +183,7 @@ class DashboardDB:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             yield conn
         finally:
@@ -193,7 +236,8 @@ class DashboardDB:
 
                             conn.execute("COMMIT;")
                         except Exception:
-                            conn.execute("ROLLBACK;")
+                            if conn.in_transaction:
+                                conn.execute("ROLLBACK;")
                             raise
                     break
                 except sqlite3.OperationalError as exc:
@@ -215,7 +259,16 @@ class DashboardDB:
         """Execute a short-lived read transaction under WAL snapshot isolation."""
         self.ensure_initialized()
         with self._connect() as conn:
-            return fn(conn)
+            conn.execute("BEGIN DEFERRED;")
+            try:
+                result = fn(conn)
+                if conn.in_transaction:
+                    conn.execute("COMMIT;")
+                return result
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
 
     def write(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """Execute a serialized write transaction under process-local lock and BEGIN IMMEDIATE."""
@@ -227,7 +280,8 @@ class DashboardDB:
                     result = fn(conn)
                     conn.execute("COMMIT;")
                 except Exception:
-                    conn.execute("ROLLBACK;")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
                     raise
             self._restrict_sqlite_files()
             return result
@@ -901,3 +955,385 @@ class JobRepository:
             return int(cur.rowcount)
 
         return self.db.write(_op)
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQLite LIKE wildcard characters cleanly when using ESCAPE '\\'."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+class IncidentIndexRepository:
+    """Indexed SQLite query store and lifecycle/audit history for operational incidents."""
+
+    _SORT_COLUMNS = {
+        "updated_at": "updated_at",
+        "created_at": "created_at",
+        "severity": (
+            "CASE severity "
+            "WHEN 'CRITICAL' THEN 5 "
+            "WHEN 'HIGH' THEN 4 "
+            "WHEN 'MEDIUM' THEN 3 "
+            "WHEN 'LOW' THEN 2 "
+            "WHEN 'INFO' THEN 1 "
+            "ELSE 0 END"
+        ),
+        "status": "status",
+    }
+
+    def __init__(self, db: DashboardDB) -> None:
+        self.db = db
+
+    def sync_snapshot(
+        self,
+        records: List[Dict[str, Any]],
+        synced_at: str,
+        present_ids: Optional[set[str]] = None,
+    ) -> None:
+        """Synchronize the SQLite incident query index with canonical IncidentRepository records."""
+
+        def _op(conn: sqlite3.Connection) -> None:
+            seen_ids: set[str] = set()
+            for rec in records:
+                inc_id = str(rec["incident_id"])
+                seen_ids.add(inc_id)
+                conn.execute(
+                    """
+                    INSERT INTO incidents (
+                        incident_id, version, title, category, severity, status,
+                        components_json, sources_json, created_at, updated_at,
+                        acknowledged_by, acknowledged_at, resolved_by, resolved_at,
+                        closed_by, closed_at, synced_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(incident_id) DO UPDATE SET
+                        version = excluded.version,
+                        title = excluded.title,
+                        category = excluded.category,
+                        severity = excluded.severity,
+                        status = excluded.status,
+                        components_json = excluded.components_json,
+                        sources_json = excluded.sources_json,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at,
+                        acknowledged_by = CASE
+                            WHEN incidents.status IN ('RESOLVED', 'CLOSED')
+                                 AND excluded.status NOT IN ('RESOLVED', 'CLOSED')
+                            THEN excluded.acknowledged_by
+                            ELSE COALESCE(incidents.acknowledged_by, excluded.acknowledged_by)
+                        END,
+                        acknowledged_at = CASE
+                            WHEN incidents.status IN ('RESOLVED', 'CLOSED')
+                                 AND excluded.status NOT IN ('RESOLVED', 'CLOSED')
+                            THEN excluded.acknowledged_at
+                            ELSE COALESCE(incidents.acknowledged_at, excluded.acknowledged_at)
+                        END,
+                        resolved_by = CASE
+                            WHEN excluded.status IN ('RESOLVED', 'CLOSED')
+                            THEN COALESCE(incidents.resolved_by, excluded.resolved_by)
+                            ELSE NULL
+                        END,
+                        resolved_at = excluded.resolved_at,
+                        closed_by = CASE
+                            WHEN excluded.status = 'CLOSED'
+                            THEN COALESCE(incidents.closed_by, excluded.closed_by)
+                            ELSE NULL
+                        END,
+                        closed_at = excluded.closed_at,
+                        synced_at = excluded.synced_at
+                    WHERE excluded.version >= incidents.version;
+                    """,
+                    (
+                        inc_id,
+                        int(rec["version"]),
+                        str(rec["title"]),
+                        str(rec["category"]),
+                        str(rec["severity"]),
+                        str(rec["status"]),
+                        str(rec["components_json"]),
+                        str(rec["sources_json"]),
+                        str(rec["created_at"]),
+                        str(rec["updated_at"]),
+                        rec.get("acknowledged_by"),
+                        rec.get("acknowledged_at"),
+                        rec.get("resolved_by"),
+                        rec.get("resolved_at"),
+                        rec.get("closed_by"),
+                        rec.get("closed_at"),
+                        synced_at,
+                    ),
+                )
+
+            retained_ids = present_ids if present_ids is not None else seen_ids
+            existing_rows = conn.execute("SELECT incident_id FROM incidents;").fetchall()
+            stale_ids = [
+                r["incident_id"] for r in existing_rows if r["incident_id"] not in retained_ids
+            ]
+            for stale_id in stale_ids:
+                conn.execute("DELETE FROM incidents WHERE incident_id = ?;", (stale_id,))
+
+        self.db.write(_op)
+
+    def upsert_with_history(
+        self,
+        record: Dict[str, Any],
+        synced_at: str,
+        history_entry: Optional[Dict[str, Any]] = None,
+        expected_version: Optional[int] = None,
+        audit_entry: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically update the incident index, status history, and security audit log."""
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            inc_id = str(record["incident_id"])
+            if expected_version is not None:
+                existing = conn.execute(
+                    "SELECT version FROM incidents WHERE incident_id = ?;",
+                    (inc_id,),
+                ).fetchone()
+                if existing is not None and int(existing["version"]) != expected_version:
+                    raise ConcurrencyConflictError(
+                        inc_id,
+                        expected=expected_version,
+                        actual=int(existing["version"]),
+                    )
+
+            conn.execute(
+                """
+                INSERT INTO incidents (
+                    incident_id, version, title, category, severity, status,
+                    components_json, sources_json, created_at, updated_at,
+                    acknowledged_by, acknowledged_at, resolved_by, resolved_at,
+                    closed_by, closed_at, synced_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(incident_id) DO UPDATE SET
+                    version = excluded.version,
+                    title = excluded.title,
+                    category = excluded.category,
+                    severity = excluded.severity,
+                    status = excluded.status,
+                    components_json = excluded.components_json,
+                    sources_json = excluded.sources_json,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    acknowledged_by = excluded.acknowledged_by,
+                    acknowledged_at = excluded.acknowledged_at,
+                    resolved_by = excluded.resolved_by,
+                    resolved_at = excluded.resolved_at,
+                    closed_by = excluded.closed_by,
+                    closed_at = excluded.closed_at,
+                    synced_at = excluded.synced_at;
+                """,
+                (
+                    inc_id,
+                    int(record["version"]),
+                    str(record["title"]),
+                    str(record["category"]),
+                    str(record["severity"]),
+                    str(record["status"]),
+                    str(record["components_json"]),
+                    str(record["sources_json"]),
+                    str(record["created_at"]),
+                    str(record["updated_at"]),
+                    record.get("acknowledged_by"),
+                    record.get("acknowledged_at"),
+                    record.get("resolved_by"),
+                    record.get("resolved_at"),
+                    record.get("closed_by"),
+                    record.get("closed_at"),
+                    synced_at,
+                ),
+            )
+
+            if history_entry is not None:
+                raw_note = history_entry.get("note")
+                safe_note = _scrub_secrets(str(raw_note))[:1000] if raw_note else None
+                to_status_val = history_entry["to_status"]
+                hist_action_val = history_entry["action"]
+                actor_user_val = history_entry["actor_username"]
+                hist_changed_val = history_entry["changed_at"]
+                conn.execute(
+                    """
+                    INSERT INTO incident_status_history (
+                        incident_id, from_status, to_status, action,
+                        actor_user_id, actor_username, note, request_id, changed_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        inc_id,
+                        history_entry.get("from_status"),
+                        None if to_status_val is None else str(to_status_val),
+                        None if hist_action_val is None else str(hist_action_val),
+                        history_entry.get("actor_user_id"),
+                        None if actor_user_val is None else str(actor_user_val),
+                        safe_note,
+                        history_entry.get("request_id"),
+                        None if hist_changed_val is None else str(hist_changed_val),
+                    ),
+                )
+
+            if audit_entry is not None:
+                raw_detail = audit_entry.get("detail")
+                safe_detail = _scrub_secrets(str(raw_detail))[:1000] if raw_detail else None
+                audit_action_val = audit_entry["action"]
+                audit_outcome_val = audit_entry.get("outcome", "success")
+                audit_ts_val = audit_entry.get("changed_at") or synced_at
+                conn.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        actor_user_id, actor_username, action, resource_type,
+                        resource_id, outcome, detail, client_ip, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        audit_entry.get("actor_user_id"),
+                        audit_entry.get("actor_username"),
+                        None if audit_action_val is None else str(audit_action_val),
+                        audit_entry.get("resource_type"),
+                        audit_entry.get("resource_id"),
+                        None if audit_outcome_val is None else str(audit_outcome_val),
+                        safe_detail,
+                        audit_entry.get("client_ip"),
+                        None if audit_ts_val is None else str(audit_ts_val),
+                    ),
+                )
+
+            saved = conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?;",
+                (inc_id,),
+            ).fetchone()
+            return dict(saved)
+
+        return self.db.write(_op)
+
+    def get_incident(self, incident_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch indexed lifecycle metadata for one incident."""
+
+        def _op(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = conn.execute(
+                "SELECT * FROM incidents WHERE incident_id = ?;",
+                (incident_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self.db.read(_op)
+
+    def get_history(self, incident_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return bounded reverse-chronological (newest first) status history for one incident."""
+        safe_limit = max(1, min(int(limit), 200))
+
+        def _op(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT id, incident_id, from_status, to_status, action,
+                       actor_user_id, actor_username, note, request_id, changed_at
+                FROM incident_status_history
+                WHERE incident_id = ?
+                ORDER BY changed_at DESC, id DESC
+                LIMIT ?;
+                """,
+                (incident_id, safe_limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self.db.read(_op)
+
+    def list_incidents(
+        self,
+        *,
+        status: Optional[str] = None,
+        severity: Optional[str] = None,
+        category: Optional[str] = None,
+        active_only: bool = False,
+        source: Optional[str] = None,
+        component: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+        sort_by: str = "updated_at",
+        sort_order: str = "desc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Query incidents directly in SQLite using parameterized filters and bounded pagination."""
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if severity is not None:
+            clauses.append("severity = ?")
+            params.append(severity)
+        if category is not None:
+            clauses.append("category = ?")
+            params.append(category)
+        if active_only:
+            clauses.append("status NOT IN ('RESOLVED', 'CLOSED')")
+        if source is not None:
+            clauses.append("LOWER(sources_json) LIKE ? ESCAPE '\\'")
+            params.append(f'%"{_escape_like(source.strip().lower())}"%')
+        if component is not None and component.strip():
+            comp_pat = f"%{_escape_like(component.strip().lower())}%"
+            clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(incidents.components_json) AS comp "
+                "WHERE LOWER(comp.value) LIKE ? ESCAPE '\\')"
+            )
+            params.append(comp_pat)
+        if since is not None:
+            clauses.append("updated_at >= ?")
+            params.append(since)
+        if until is not None:
+            clauses.append("updated_at <= ?")
+            params.append(until)
+        if search is not None and search.strip():
+            q_pat = f"%{_escape_like(search.strip().lower())}%"
+            clauses.append(
+                "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(incident_id) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([q_pat, q_pat])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sort_expr = self._SORT_COLUMNS.get(sort_by, "updated_at")
+        order_dir = "ASC" if sort_order.lower() == "asc" else "DESC"
+        safe_limit = max(1, min(int(limit), 100))
+        safe_offset = max(0, int(offset))
+
+        def _op(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any]], int]:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM incidents {where_sql};",
+                    tuple(params),
+                ).fetchone()["cnt"]
+            )
+            rows = conn.execute(
+                f"""
+                SELECT *
+                FROM incidents
+                {where_sql}
+                ORDER BY {sort_expr} {order_dir}, incident_id ASC
+                LIMIT ? OFFSET ?;
+                """,
+                tuple(params) + (safe_limit, safe_offset),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+        return self.db.read(_op)
+
+    def active_severity_counts(self) -> Dict[str, int]:
+        """Compute active (non-RESOLVED/non-CLOSED) incident counts grouped by severity."""
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, int]:
+            rows = conn.execute(
+                """
+                SELECT severity, COUNT(*) AS cnt
+                FROM incidents
+                WHERE status NOT IN ('RESOLVED', 'CLOSED')
+                GROUP BY severity;
+                """
+            ).fetchall()
+            return {str(r["severity"]): int(r["cnt"]) for r in rows}
+
+        return self.db.read(_op)

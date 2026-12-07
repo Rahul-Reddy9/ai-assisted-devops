@@ -4,34 +4,32 @@
 
 from dataclasses import dataclass
 import hmac
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List
 
 from fastapi import Depends, Request
 
 from devops_ai.api.deps import APIContainer
 from devops_ai.api.security import (
+    APIHTTPError,
     SESSION_COOKIE_NAME,
     is_trusted_browser_origin,
     permissions_for_role,
     verify_raw_secret_hash,
     verify_session_cookie_signature,
 )
-from devops_ai.core.exceptions import DevOpsAIError
 
-
-class APIHTTPError(DevOpsAIError):
-    """Structured API-layer error carrying explicit HTTP status and optional headers."""
-
-    def __init__(
-        self,
-        status_code: int,
-        message: str,
-        code: str,
-        headers: Optional[Dict[str, str]] = None,
-    ) -> None:
-        super().__init__(message, code=code)
-        self.status_code = status_code
-        self.headers = headers or {}
+__all__ = [
+    "APIHTTPError",
+    "AuthenticatedUser",
+    "get_client_ip",
+    "get_container",
+    "get_current_user",
+    "require_permissions",
+    "require_permissions_with_csrf",
+    "require_roles",
+    "require_roles_with_csrf",
+    "require_trusted_origin",
+]
 
 
 @dataclass(frozen=True)
@@ -172,6 +170,38 @@ def require_roles_with_csrf(*allowed_roles: str) -> Callable[..., AuthenticatedU
 
     def _dependency(user: AuthenticatedUser = Depends(require_csrf_verified)) -> AuthenticatedUser:
         if user.role not in allowed:
+            raise APIHTTPError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="Insufficient permissions for this operation.",
+            )
+        return user
+
+    return _dependency
+
+
+def require_permissions(*required_permissions: str) -> Callable[..., AuthenticatedUser]:
+    """Enforce that authenticated user possesses all required RBAC permissions."""
+    required = tuple(required_permissions)
+
+    def _dependency(user: AuthenticatedUser = Depends(get_current_user)) -> AuthenticatedUser:
+        if not all(perm in user.permissions for perm in required):
+            raise APIHTTPError(
+                status_code=403,
+                code="FORBIDDEN",
+                message="Insufficient permissions for this operation.",
+            )
+        return user
+
+    return _dependency
+
+
+def require_permissions_with_csrf(*required_permissions: str) -> Callable[..., AuthenticatedUser]:
+    """Enforce RBAC permissions plus Origin/Referer and X-CSRF-Token verification."""
+    required = tuple(required_permissions)
+
+    def _dependency(user: AuthenticatedUser = Depends(require_csrf_verified)) -> AuthenticatedUser:
+        if not all(perm in user.permissions for perm in required):
             raise APIHTTPError(
                 status_code=403,
                 code="FORBIDDEN",

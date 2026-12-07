@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from devops_ai.api.db import (
     AuditLogRepository,
     DashboardDB,
+    IncidentIndexRepository,
     JobRepository,
     SessionRepository,
     UserRepository,
 )
+from devops_ai.api.incident_service import IncidentService
 from devops_ai.api.jobs import JobManager
 from devops_ai.api.observability_service import (
     ComponentHealthService,
@@ -43,6 +45,8 @@ class APIContainer:
     prometheus_service: PrometheusQueryService
     component_health: ComponentHealthService
     metrics_reader: LocalMetricsFallbackService
+    incident_index: IncidentIndexRepository
+    incident_service: IncidentService
 
     @classmethod
     def build(cls, settings: Settings) -> "APIContainer":
@@ -89,6 +93,13 @@ class APIContainer:
             settings=settings,
             prometheus_service=prometheus_service,
         )
+        incident_index = IncidentIndexRepository(db)
+        incident_service = IncidentService(
+            settings=settings,
+            incident_repo=None,
+            index_repo=incident_index,
+            audit_logs=audit_logs,
+        )
 
         return cls(
             settings=settings,
@@ -106,6 +117,8 @@ class APIContainer:
             prometheus_service=prometheus_service,
             component_health=component_health,
             metrics_reader=metrics_reader,
+            incident_index=incident_index,
+            incident_service=incident_service,
         )
 
     def close(self) -> None:
