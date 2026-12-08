@@ -9,11 +9,13 @@ from devops_ai.api.db import (
     DashboardDB,
     IncidentIndexRepository,
     JobRepository,
+    KnowledgeDocumentRepository,
     SessionRepository,
     UserRepository,
 )
 from devops_ai.api.incident_service import IncidentService
 from devops_ai.api.jobs import JobManager
+from devops_ai.api.knowledge_service import KnowledgeService
 from devops_ai.api.observability_service import (
     ComponentHealthService,
     LocalMetricsFallbackService,
@@ -47,6 +49,8 @@ class APIContainer:
     metrics_reader: LocalMetricsFallbackService
     incident_index: IncidentIndexRepository
     incident_service: IncidentService
+    knowledge_docs: KnowledgeDocumentRepository
+    knowledge_service: KnowledgeService
 
     @classmethod
     def build(cls, settings: Settings) -> "APIContainer":
@@ -100,6 +104,19 @@ class APIContainer:
             index_repo=incident_index,
             audit_logs=audit_logs,
         )
+        knowledge_docs = KnowledgeDocumentRepository(db)
+        knowledge_service = KnowledgeService(
+            settings=settings,
+            doc_repo=knowledge_docs,
+            audit_logs=audit_logs,
+            job_manager=job_manager,
+        )
+        if (
+            knowledge_docs.list_documents(status="PENDING", limit=1)[1]
+            + knowledge_docs.list_documents(status="PROCESSING", limit=1)[1]
+            > 0
+        ):
+            knowledge_service.recover_interrupted_ingestions()
 
         return cls(
             settings=settings,
@@ -119,6 +136,8 @@ class APIContainer:
             metrics_reader=metrics_reader,
             incident_index=incident_index,
             incident_service=incident_service,
+            knowledge_docs=knowledge_docs,
+            knowledge_service=knowledge_service,
         )
 
     def close(self) -> None:

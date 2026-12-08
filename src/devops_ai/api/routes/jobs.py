@@ -17,9 +17,11 @@ from devops_ai.api.auth import (
 )
 from devops_ai.api.deps import APIContainer
 from devops_ai.api.schemas import JobListResponse, JobResponse
+from devops_ai.api.security import strip_host_paths
 from devops_ai.core.exceptions import ConcurrencyConflictError
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
+_KNOWLEDGE_PRIVATE_JOB_TYPES = frozenset({"knowledge.upload", "knowledge.text"})
 
 
 def _row_to_job_response(row: dict) -> JobResponse:
@@ -38,6 +40,9 @@ def _row_to_job_response(row: dict) -> JobResponse:
         except ValueError:
             result = None
 
+    err_msg = row.get("error_message")
+    safe_err = strip_host_paths(err_msg) if isinstance(err_msg, str) and err_msg else err_msg
+
     return JobResponse(
         id=row["id"],
         job_type=row["job_type"],
@@ -49,11 +54,19 @@ def _row_to_job_response(row: dict) -> JobResponse:
         created_by=row["created_by"],
         payload=payload,
         result=result,
-        error_message=row.get("error_message"),
+        error_message=safe_err,
         progress=int(row.get("progress", 0)),
         created_at=row["created_at"],
         started_at=row.get("started_at"),
         finished_at=row.get("finished_at"),
+    )
+
+
+def _is_restricted_knowledge_job(row: dict, user: AuthenticatedUser) -> bool:
+    return (
+        row.get("job_type") in _KNOWLEDGE_PRIVATE_JOB_TYPES
+        and row.get("created_by") != user.user_id
+        and user.role != "admin"
     )
 
 
@@ -67,7 +80,7 @@ def list_jobs(
     user: AuthenticatedUser = Depends(get_current_user),
     container: APIContainer = Depends(get_container),
 ) -> JobListResponse:
-    """List background jobs (viewers see only their own jobs; operator/admin see all)."""
+    """List background jobs (viewers and non-admin operators never see other users' knowledge jobs)."""
     scoped_owner = user.user_id if user.role == "viewer" else None
     rows, total = container.jobs_repo.list_jobs(
         created_by=scoped_owner,
@@ -75,9 +88,11 @@ def list_jobs(
         limit=limit,
         offset=offset,
     )
+    visible_rows = [r for r in rows if not _is_restricted_knowledge_job(r, user)]
+    hidden_count = len(rows) - len(visible_rows)
     return JobListResponse(
-        items=[_row_to_job_response(r) for r in rows],
-        total=total,
+        items=[_row_to_job_response(r) for r in visible_rows],
+        total=max(0, total - hidden_count),
         limit=limit,
         offset=offset,
     )
@@ -95,7 +110,9 @@ def get_job(
         raise APIHTTPError(
             status_code=404, code="JOB_NOT_FOUND", message=f"Job '{job_id}' not found."
         )
-    if user.role == "viewer" and row["created_by"] != user.user_id:
+    if (
+        user.role == "viewer" and row["created_by"] != user.user_id
+    ) or _is_restricted_knowledge_job(row, user):
         raise APIHTTPError(
             status_code=403,
             code="FORBIDDEN",
@@ -113,6 +130,17 @@ def cancel_job(
     container: APIContainer = Depends(get_container),
 ) -> JobResponse:
     """Cancel a queued job (200 cancelled) or signal cooperative running cancel (202 running)."""
+    existing = container.jobs_repo.get_job(job_id)
+    if existing is None:
+        raise APIHTTPError(
+            status_code=404, code="JOB_NOT_FOUND", message=f"Job '{job_id}' not found."
+        )
+    if _is_restricted_knowledge_job(existing, user):
+        raise APIHTTPError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="Insufficient permissions to cancel this knowledge job.",
+        )
     try:
         updated = container.job_manager.cancel_job(job_id)
     except ConcurrencyConflictError:

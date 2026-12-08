@@ -276,6 +276,54 @@ class Settings(BaseSettings):
         description="Minimum similarity threshold for retrieval results",
     )
 
+    # RAG & Knowledge API Request Limits (Stage 9.5.4)
+    rag_api_max_text_chars: int = Field(
+        default=500_000,
+        ge=1_000,
+        le=5_000_000,
+        description="Maximum character length allowed for direct JSON knowledge text ingestion",
+    )
+    rag_api_max_query_chars: int = Field(
+        default=2_000,
+        ge=16,
+        le=10_000,
+        description="Maximum character length allowed for knowledge semantic search queries",
+    )
+    rag_api_max_top_k: int = Field(
+        default=50,
+        ge=1,
+        le=50,
+        description="Hard upper cap on top_k chunks returned per knowledge search request",
+    )
+    rag_api_max_document_ids_filter: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="Maximum number of document IDs permitted in a knowledge search filter",
+    )
+    rag_api_max_page_size: int = Field(
+        default=100,
+        ge=1,
+        le=200,
+        description="Maximum page size allowed for paginated knowledge document and chunk queries",
+    )
+    rag_api_max_metadata_keys: int = Field(
+        default=16,
+        ge=1,
+        le=64,
+        description="Maximum number of user-supplied metadata keys permitted per knowledge operation",
+    )
+    rag_api_multipart_overhead_bytes: int = Field(
+        default=64 * 1024,
+        ge=1024,
+        le=1024 * 1024,
+        description="Maximum multipart boundary and field overhead bytes permitted above rag_max_file_size_bytes",
+    )
+    rag_api_allowed_filter_fields: List[str] = Field(
+        default_factory=lambda: ["collection", "format", "source_name"],
+        description="Strict allowlist of metadata fields permitted in knowledge search filters",
+    )
+
     # RAG Evaluation and Observability Configuration (Phase 5 Commit 4)
     rag_eval_default_k: List[int] = Field(
         default=[1, 3, 5],
@@ -564,6 +612,28 @@ class Settings(BaseSettings):
                 f"Unsupported vector store backend '{v}'. Allowed backends: {sorted(allowed)}"
             )
         return lowered
+
+    @field_validator("rag_api_allowed_filter_fields")
+    @classmethod
+    def validate_rag_api_allowed_filter_fields(cls, fields: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        seen = set()
+        for raw in fields:
+            field = str(raw).strip()
+            if not field:
+                raise ValueError("rag_api_allowed_filter_fields entries must not be empty")
+            if field.startswith("$"):
+                raise ValueError(
+                    f"Metadata filter field '{field}' must not start with '$' (reserved operator prefix)"
+                )
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", field):
+                raise ValueError(
+                    f"Invalid metadata filter field '{field}'. Expected lowercase identifier [a-z][a-z0-9_]*"
+                )
+            if field not in seen:
+                seen.add(field)
+                cleaned.append(field)
+        return cleaned
 
     @field_validator("ollama_host")
     @classmethod

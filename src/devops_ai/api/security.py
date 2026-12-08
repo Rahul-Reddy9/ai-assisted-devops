@@ -4,6 +4,7 @@
 
 import base64
 from collections import OrderedDict, deque
+from collections.abc import Collection, Mapping
 import hashlib
 import hmac
 import math
@@ -18,7 +19,11 @@ import urllib.parse
 import uuid
 
 from devops_ai.core.config import Settings
-from devops_ai.core.exceptions import ConfigurationError, DevOpsAIError
+from devops_ai.core.exceptions import (
+    ConfigurationError,
+    DevOpsAIError,
+    DocumentSecurityError,
+)
 from devops_ai.core.file_io import atomic_write_text
 from devops_ai.core.logging import _scrub_secrets, get_logger, redact_url_credentials
 
@@ -63,6 +68,7 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "integrations:read",
         "settings:read",
         "jobs:read",
+        "knowledge:read",
     ],
     "operator": [
         "health:read",
@@ -78,6 +84,9 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "settings:read",
         "jobs:read",
         "jobs:cancel",
+        "knowledge:read",
+        "knowledge:write",
+        "knowledge:delete",
     ],
     "admin": [
         "health:read",
@@ -97,6 +106,10 @@ ROLE_PERMISSIONS: Dict[str, List[str]] = {
         "audit:read",
         "jobs:read",
         "jobs:cancel",
+        "knowledge:read",
+        "knowledge:write",
+        "knowledge:delete",
+        "knowledge:admin",
     ],
 }
 
@@ -497,6 +510,15 @@ class LoginRateLimiter:
 
 
 _EMBEDDED_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s'\"<>]+")
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[/\\][^\s'\"]+(?:\s+(?!(?:at|in|on|from|for|with|and|or)\b)[^\s'\"]+)*|(?<![:\w])(?:/[A-Za-z0-9._-]+){2,})"
+)
+
+
+def strip_host_paths(message: str) -> str:
+    """Redact local Windows/POSIX filesystem paths and secrets from diagnostic text."""
+    url_scrubbed = sanitize_error_message(message)
+    return _HOST_PATH_RE.sub("[PATH]", url_scrubbed)
 
 
 def sanitize_error_message(message: str) -> str:
@@ -532,3 +554,130 @@ def sanitize_job_value(value: Any, key_hint: str = "") -> Any:
             return redact_url_credentials(text)
         return _scrub_secrets(text)
     return value
+
+
+_KNOWLEDGE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_KNOWLEDGE_COLLECTION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,61}[A-Za-z0-9]$")
+_WINDOWS_RESERVED_DEVICE_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MIN_INT64 = -(2**63)
+_MAX_INT64 = 2**63 - 1
+
+
+def sanitize_knowledge_filename(filename: str) -> str:
+    """Validate and normalize an uploaded knowledge filename without directory components."""
+    if not isinstance(filename, str):
+        raise ValueError("Knowledge document filename must be a string.")
+    if "\x00" in filename or _CONTROL_CHAR_RE.search(filename):
+        raise DocumentSecurityError("Knowledge filename contains prohibited control characters.")
+    cleaned = filename.strip()
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise DocumentSecurityError(
+            "Path separators or traversal segments are not permitted in filename."
+        )
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned.endswith(".")
+        or not _KNOWLEDGE_FILENAME_PATTERN.fullmatch(cleaned)
+    ):
+        raise ValueError(
+            "Filename must be 1-128 characters using letters, numbers, '.', '_', or '-'."
+        )
+    stem = cleaned.split(".", 1)[0]
+    if _WINDOWS_RESERVED_DEVICE_RE.fullmatch(stem):
+        raise DocumentSecurityError("Knowledge filename uses a reserved Windows device name.")
+    return cleaned
+
+
+def validate_knowledge_collection_name(collection: str) -> str:
+    """Validate a Chroma-compatible knowledge collection identifier."""
+    if not isinstance(collection, str):
+        raise ValueError("Collection name must be a string.")
+    if _CONTROL_CHAR_RE.search(collection):
+        raise ValueError("Collection name must not contain control characters.")
+    cleaned = collection.strip()
+    if (
+        cleaned.startswith("$")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _KNOWLEDGE_COLLECTION_PATTERN.fullmatch(cleaned)
+    ):
+        raise ValueError(
+            "Collection name must be 3-63 characters using letters, numbers, '_', or '-'."
+        )
+    return cleaned
+
+
+def validate_knowledge_filter_metadata(
+    raw_filter: Optional[Mapping[str, Any]],
+    *,
+    allowed_fields: Collection[str],
+    max_keys: int = 16,
+) -> Dict[str, Any]:
+    """Enforce strict allowlisted scalar equality filters for vector metadata queries."""
+    if raw_filter is None:
+        return {}
+    if not isinstance(raw_filter, Mapping):
+        raise ValueError(
+            "Metadata filter must be a JSON object mapping field names to scalar values."
+        )
+    if len(raw_filter) > max_keys:
+        raise ValueError(f"Metadata filter may contain at most {max_keys} fields.")
+
+    allowed_set = frozenset(allowed_fields)
+    sanitized: Dict[str, Any] = {}
+    for raw_key, raw_val in raw_filter.items():
+        if not isinstance(raw_key, str):
+            raise ValueError("Metadata filter keys must be strings.")
+        if _CONTROL_CHAR_RE.search(raw_key):
+            raise ValueError("Metadata filter keys must not contain control characters.")
+        key = raw_key.strip()
+        if key.startswith("$") or key not in allowed_set:
+            raise ValueError(
+                f"Unsupported metadata filter field '{key}'. Allowed fields: {sorted(allowed_set)}"
+            )
+        if isinstance(raw_val, (dict, list, tuple, set)) or raw_val is None:
+            raise ValueError(f"Metadata filter value for '{key}' must be a non-null scalar.")
+        if isinstance(raw_val, float) and not math.isfinite(raw_val):
+            raise ValueError(f"Metadata filter value for '{key}' must be finite.")
+        if isinstance(raw_val, str):
+            if _CONTROL_CHAR_RE.search(raw_val):
+                raise ValueError(f"Metadata filter value for '{key}' contains control characters.")
+            trimmed = raw_val.strip()
+            if not trimmed or len(trimmed) > 256:
+                raise ValueError(f"Metadata filter value for '{key}' must be 1-256 characters.")
+            sanitized[key] = trimmed
+        elif isinstance(raw_val, bool):
+            sanitized[key] = raw_val
+        elif isinstance(raw_val, int):
+            if raw_val < _MIN_INT64 or raw_val > _MAX_INT64:
+                raise ValueError(
+                    f"Metadata filter integer value for '{key}' exceeds signed 64-bit bounds."
+                )
+            sanitized[key] = raw_val
+        elif isinstance(raw_val, float):
+            sanitized[key] = raw_val
+        else:
+            raise ValueError(f"Metadata filter value for '{key}' must be a scalar.")
+    return sanitized
+
+
+def clamp_knowledge_top_k(
+    requested_top_k: Optional[int],
+    *,
+    default_top_k: int,
+    max_top_k: int,
+) -> int:
+    """Validate lower bound and enforce hard API upper bound on retrieval top_k."""
+    if max_top_k < 1:
+        raise ValueError("max_top_k must be at least 1.")
+    effective = default_top_k if requested_top_k is None else requested_top_k
+    if isinstance(effective, bool) or not isinstance(effective, int) or effective < 1:
+        raise ValueError("top_k must be a positive integer.")
+    return min(effective, max_top_k)
+
+
+KNOWLEDGE_INT64_MIN = _MIN_INT64
+KNOWLEDGE_INT64_MAX = _MAX_INT64

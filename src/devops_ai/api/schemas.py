@@ -2,8 +2,20 @@
 # Licensed under the Apache License, Version 2.0
 """Pydantic v2 API request and response schemas for the DevOps AI dashboard."""
 
-from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+import math
+from typing import Any, Dict, List, Literal, Optional, Union
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+)
+
+from devops_ai.api.security import KNOWLEDGE_INT64_MAX, KNOWLEDGE_INT64_MIN
 
 
 class ErrorDetail(BaseModel):
@@ -540,3 +552,203 @@ class ResolveIncidentRequest(BaseModel):
 
     resolution_summary: Optional[str] = Field(default=None, max_length=2000)
     expected_version: Optional[int] = Field(default=None, ge=1)
+
+
+def _validate_finite_scalar_dict(
+    raw: Optional[Dict[str, Any]], *, label: str
+) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{label} keys must be non-empty strings.")
+        if isinstance(v, (dict, list, tuple, set)) or v is None:
+            raise ValueError(f"{label} values must be non-null scalars.")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"{label} numeric values must be finite.")
+        if isinstance(v, int) and not isinstance(v, bool):
+            if v < KNOWLEDGE_INT64_MIN or v > KNOWLEDGE_INT64_MAX:
+                raise ValueError(f"{label} integer values must fit within signed 64-bit bounds.")
+    return raw
+
+
+class KnowledgeDocumentItem(BaseModel):
+    """Sanitized authoritative knowledge document record without internal paths."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    collection: str
+    safe_filename: str
+    display_name: str
+    source_type: Literal["upload", "text"]
+    file_format: Literal["markdown", "text", "pdf", "json", "yaml"]
+    content_hash: str
+    file_size_bytes: int
+    character_count: int
+    chunk_count: int
+    status: Literal["PENDING", "PROCESSING", "READY", "FAILED", "DELETED"]
+    version: int
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    error_summary: Optional[str] = None
+    job_id: Optional[str] = None
+    created_by: Optional[str] = None
+    updated_by: Optional[str] = None
+    created_at: str
+    updated_at: str
+    indexed_at: Optional[str] = None
+
+
+class KnowledgeDocumentListResponse(BaseModel):
+    """Paginated list of active knowledge documents."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[KnowledgeDocumentItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class KnowledgeTextIngestRequest(BaseModel):
+    """Validated plain-text knowledge document ingestion payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: StrictStr = Field(min_length=1, max_length=128)
+    content: StrictStr = Field(min_length=1)
+    file_format: Literal["markdown", "text", "json", "yaml"] = "markdown"
+    collection: StrictStr = Field(default="devops_ai_rag", min_length=3, max_length=63)
+    display_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=200)
+    metadata: Optional[Dict[StrictStr, Union[StrictStr, StrictBool, StrictInt, StrictFloat]]] = None
+    on_duplicate: Literal["skip", "conflict"] = "skip"
+    run_async: StrictBool = True
+
+    @field_validator("metadata")
+    @classmethod
+    def check_metadata_finite_scalars(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return _validate_finite_scalar_dict(v, label="metadata")
+
+
+class KnowledgeIngestionResponse(BaseModel):
+    """Unified response for synchronous and asynchronous knowledge document ingestion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    duplicate: bool
+    status: Literal["QUEUED", "READY", "SKIPPED"]
+    job_id: Optional[str] = None
+    document: KnowledgeDocumentItem
+
+
+class KnowledgeDeleteResponse(BaseModel):
+    """Outcome of soft-deleting a knowledge document and purging its vector chunks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    collection: str
+    deleted_chunks: int
+    already_deleted: bool
+    hard_deleted: bool = False
+    status: Literal["DELETED"] = "DELETED"
+
+
+class KnowledgeSearchRequest(BaseModel):
+    """Validated semantic search query against indexed collection documents."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: StrictStr = Field(min_length=1, max_length=10_000)
+    collection: StrictStr = Field(default="devops_ai_rag", min_length=3, max_length=63)
+    top_k: Optional[StrictInt] = Field(default=None, ge=1, le=50)
+    score_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    filter_metadata: Optional[
+        Dict[StrictStr, Union[StrictStr, StrictBool, StrictInt, StrictFloat]]
+    ] = None
+    document_ids: Optional[List[StrictStr]] = Field(default=None, max_length=100)
+
+    @field_validator("score_threshold", mode="before")
+    @classmethod
+    def check_score_threshold_strict_num(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, (bool, str)):
+            raise ValueError("score_threshold must be a finite number between 0.0 and 1.0.")
+        return v
+
+    @field_validator("filter_metadata")
+    @classmethod
+    def check_filter_finite_scalars(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return _validate_finite_scalar_dict(v, label="filter_metadata")
+
+
+class KnowledgeSearchHit(BaseModel):
+    """Single scrubbed search hit tied strictly to an active READY document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str
+    document_id: str
+    collection: str
+    safe_filename: str
+    display_name: str
+    chunk_index: int
+    total_chunks: int
+    similarity_score: float
+    content: str
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeSearchResponse(BaseModel):
+    """Bounded semantic search response without internal filesystem paths."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str
+    top_k: int
+    score_threshold: float
+    total_hits: int
+    hits: List[KnowledgeSearchHit]
+
+
+class KnowledgeCollectionSummaryItem(BaseModel):
+    """Collection-scoped document catalog and vector count summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str
+    active_documents: int
+    ready_documents: int
+    pending_documents: int
+    processing_documents: int
+    failed_documents: int
+    total_chunks: int
+    vector_store_chunks: int
+    total_bytes: int
+
+
+class KnowledgeCollectionsResponse(BaseModel):
+    """Active collection summaries scoped by optional collection filter."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: List[KnowledgeCollectionSummaryItem]
+    total: int
+
+
+class KnowledgeStatsResponse(BaseModel):
+    """Aggregate or collection-scoped knowledge statistics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: Optional[str] = None
+    active_documents: int
+    total_chunks: int
+    vector_store_chunks: int
+    total_bytes: int
+    collection_count: int
+    by_status: Dict[str, int]
+    embedding_provider: str
+    embedding_model: str
+    embedding_dimension: int

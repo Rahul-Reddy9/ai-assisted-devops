@@ -27,20 +27,25 @@ from devops_ai.core.exceptions import (
     AgentNotFoundError,
     AgentSecurityError,
     BillingDataError,
+    ChunkingError,
     ConcurrencyConflictError,
     ConfigurationError,
     DatasetValidationError,
     DevOpsAIError,
     DocumentFormatError,
+    DocumentIngestionError,
     DocumentSecurityError,
     DocumentSizeLimitError,
+    EmbeddingDimensionMismatchError,
     EmbeddingProviderError,
     IncidentError,
     IncidentNotFoundError,
     LLMProviderError,
     ObservabilityError,
+    RAGError,
     RepositoryLockError,
     ResourceNotFoundError,
+    RetrievalError,
     VectorStoreError,
 )
 from devops_ai.core.logging import _scrub_secrets, get_logger
@@ -56,7 +61,128 @@ _NO_STORE_PREFIXES = (
     "/api/v1/jobs",
     "/api/v1/health/details",
     "/api/v1/incidents",
+    "/api/v1/knowledge",
 )
+
+
+class _KnowledgePayloadTooLargeError(Exception):
+    """Internal ASGI stream cap marker raised before unbounded multipart/JSON buffering."""
+
+
+class _KnowledgeRequestGuardMiddleware:
+    """Enforce hard byte limits on unsafe /api/v1/knowledge requests before body buffering."""
+
+    def __init__(self, app, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    def _max_bytes_for_path(self, path: str) -> int:
+        if path == "/api/v1/knowledge/search":
+            return max(128 * 1024, self.settings.rag_api_max_query_chars * 4 + 32 * 1024)
+        if path == "/api/v1/knowledge/documents/text":
+            return (
+                max(self.settings.rag_max_file_size_bytes, self.settings.rag_api_max_text_chars * 4)
+                + self.settings.rag_api_multipart_overhead_bytes
+            )
+        return (
+            self.settings.rag_max_file_size_bytes + self.settings.rag_api_multipart_overhead_bytes
+        )
+
+    @staticmethod
+    async def _send_error(send, *, status_code: int, code: str, message: str) -> None:
+        req_id = str(uuid.uuid4())
+        payload = ErrorResponse(
+            error=ErrorDetail(
+                code=code,
+                message=sanitize_error_message(message),
+                request_id=req_id,
+            )
+        )
+        body = payload.model_dump_json().encode("utf-8")
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-frame-options", b"DENY"),
+            (b"referrer-policy", b"no-referrer"),
+            (b"cache-control", b"no-store"),
+            (b"x-request-id", req_id.encode("ascii")),
+        ]
+        await send({"type": "http.response.start", "status": status_code, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        if not path.startswith("/api/v1/knowledge") or method not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        max_bytes = self._max_bytes_for_path(path)
+        for k, v in scope.get("headers", []):
+            if k.lower() == b"content-length":
+                try:
+                    declared = int(v.decode("ascii"))
+                except (UnicodeDecodeError, ValueError):
+                    await self._send_error(
+                        send,
+                        status_code=422,
+                        code="VALIDATION_ERROR",
+                        message="Invalid Content-Length header.",
+                    )
+                    return
+                if declared < 0:
+                    await self._send_error(
+                        send,
+                        status_code=422,
+                        code="VALIDATION_ERROR",
+                        message="Content-Length header must be non-negative.",
+                    )
+                    return
+                if declared > max_bytes:
+                    await self._send_error(
+                        send,
+                        status_code=413,
+                        code="DOCUMENT_SIZE_LIMIT_ERROR",
+                        message="Request body exceeds configured knowledge size limit.",
+                    )
+                    return
+
+        received_bytes = 0
+        response_started = False
+
+        async def _bounded_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body") or b""
+                received_bytes += len(chunk)
+                if received_bytes > max_bytes:
+                    scope["_knowledge_payload_too_large"] = True
+                    raise _KnowledgePayloadTooLargeError()
+            return message
+
+        async def _tracking_send(message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _bounded_receive, _tracking_send)
+        except _KnowledgePayloadTooLargeError:
+            if not response_started:
+                await self._send_error(
+                    send,
+                    status_code=413,
+                    code="DOCUMENT_SIZE_LIMIT_ERROR",
+                    message="Request body exceeds configured knowledge size limit.",
+                )
+                return
+            raise
 
 
 def _resolve_route_template(request: Request) -> Optional[str]:
@@ -71,6 +197,30 @@ def _resolve_route_template(request: Request) -> Optional[str]:
     route_path = getattr(matched_route, "path", None)
     if isinstance(route_path, str) and route_path:
         return route_path
+    return None
+
+
+_RAG_CLIENT_MESSAGES = (
+    (DocumentSecurityError, "Document security boundary violation."),
+    (DocumentIngestionError, "Document ingestion failed."),
+    (ChunkingError, "Document chunking failed."),
+    (DatasetValidationError, "Evaluation dataset validation failed."),
+    (EmbeddingDimensionMismatchError, "Vector embedding dimension mismatch with collection."),
+    (VectorStoreError, "Vector store operation failed."),
+    (RetrievalError, "Semantic retrieval operation failed."),
+)
+
+
+def _safe_rag_client_message(exc: RAGError) -> Optional[str]:
+    """Return a path-safe client message for RAG errors that may embed local filesystem paths."""
+    for exc_type, safe_msg in _RAG_CLIENT_MESSAGES:
+        if isinstance(exc, exc_type):
+            return safe_msg
+    if not isinstance(
+        exc,
+        (DocumentSizeLimitError, DocumentFormatError, EmbeddingProviderError),
+    ):
+        return "Knowledge base operation failed."
     return None
 
 
@@ -115,13 +265,28 @@ def _map_devops_ai_error(exc: DevOpsAIError) -> int:
         return 409
     if isinstance(exc, DocumentSizeLimitError):
         return 413
-    if isinstance(exc, (DocumentFormatError, DatasetValidationError, BillingDataError)):
+    if isinstance(
+        exc,
+        (
+            DocumentFormatError,
+            DocumentIngestionError,
+            ChunkingError,
+            DatasetValidationError,
+            BillingDataError,
+        ),
+    ):
         return 422
     if isinstance(exc, JobQueueFullError):
         return 429
     if isinstance(
         exc,
-        (LLMProviderError, EmbeddingProviderError, VectorStoreError, ObservabilityError),
+        (
+            LLMProviderError,
+            EmbeddingProviderError,
+            VectorStoreError,
+            RetrievalError,
+            ObservabilityError,
+        ),
     ):
         return 502
     if isinstance(exc, (RepositoryLockError, AgentLimitExceededError)):
@@ -153,6 +318,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(_KnowledgeRequestGuardMiddleware, settings=resolved_settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(resolved_settings.api_cors_origins),
@@ -253,6 +419,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 _scrub_secrets(exc.message),
             )
             client_message = "Storage operation failed."
+        elif isinstance(exc, RAGError):
+            safe_rag_msg = _safe_rag_client_message(exc)
+            if safe_rag_msg is not None:
+                logger.warning(
+                    "RAG error request_id=%s code=%s detail=%s",
+                    getattr(request.state, "request_id", "unknown"),
+                    exc.code,
+                    sanitize_error_message(exc.message),
+                )
+                client_message = safe_rag_msg
         return _error_response(
             request=request,
             status_code=status_code,
@@ -283,6 +459,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def starlette_http_exception_handler(
         request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
+        if request.scope.get("_knowledge_payload_too_large"):
+            return _error_response(
+                request=request,
+                status_code=413,
+                code="DOCUMENT_SIZE_LIMIT_ERROR",
+                message="Request body exceeds configured knowledge size limit.",
+            )
         return _error_response(
             request=request,
             status_code=exc.status_code,

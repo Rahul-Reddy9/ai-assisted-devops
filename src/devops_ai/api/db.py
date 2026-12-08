@@ -4,7 +4,9 @@
 
 from contextlib import contextmanager
 import datetime
+import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -14,12 +16,20 @@ import uuid
 from devops_ai.api.security import (
     hash_password,
     restrict_file_permissions,
+    sanitize_error_message,
+    sanitize_job_value,
+    sanitize_knowledge_filename,
+    validate_knowledge_collection_name,
     validate_password,
     validate_role,
     validate_username,
 )
-from devops_ai.core.exceptions import ConcurrencyConflictError, ConfigurationError
-from devops_ai.core.logging import _scrub_secrets, get_logger
+from devops_ai.core.exceptions import (
+    ConcurrencyConflictError,
+    ConfigurationError,
+    ResourceNotFoundError,
+)
+from devops_ai.core.logging import _scrub_secrets, get_logger, scrub_data_structure
 
 logger = get_logger("api.db")
 
@@ -146,9 +156,43 @@ CREATE TABLE incident_status_history (
 CREATE INDEX idx_incident_history_inc_ts ON incident_status_history (incident_id, changed_at DESC, id DESC);
 """
 
+_MIGRATION_V003_SQL = """
+CREATE TABLE knowledge_documents (
+    document_id TEXT PRIMARY KEY NOT NULL,
+    collection TEXT NOT NULL,
+    safe_filename TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK (source_type IN ('upload', 'text')),
+    file_format TEXT NOT NULL CHECK (file_format IN ('markdown', 'text', 'pdf', 'json', 'yaml')),
+    content_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL CHECK (file_size_bytes >= 0),
+    character_count INTEGER NOT NULL DEFAULT 0 CHECK (character_count >= 0),
+    chunk_count INTEGER NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'PROCESSING', 'READY', 'FAILED', 'DELETED')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    error_summary TEXT,
+    job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    deleted_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    indexed_at TEXT,
+    deleted_at TEXT,
+    CHECK (status != 'READY' OR chunk_count >= 1)
+);
+CREATE UNIQUE INDEX uq_knowledge_docs_col_hash_active ON knowledge_documents (collection, content_hash) WHERE status != 'DELETED';
+CREATE INDEX idx_knowledge_docs_col_status_upd ON knowledge_documents (collection, status, updated_at DESC, document_id ASC);
+CREATE INDEX idx_knowledge_docs_status_upd ON knowledge_documents (status, updated_at DESC, document_id ASC);
+CREATE INDEX idx_knowledge_docs_upd ON knowledge_documents (updated_at DESC, document_id ASC);
+CREATE INDEX idx_knowledge_docs_job ON knowledge_documents (job_id);
+"""
+
 MIGRATIONS: List[Tuple[int, str, str]] = [
     (1, "v001_initial_dashboard_schema", _MIGRATION_V001_SQL),
     (2, "v002_incident_index_and_lifecycle", _MIGRATION_V002_SQL),
+    (3, "v003_knowledge_documents_catalog", _MIGRATION_V003_SQL),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -1335,5 +1379,788 @@ class IncidentIndexRepository:
                 """
             ).fetchall()
             return {str(r["severity"]): int(r["cnt"]) for r in rows}
+
+        return self.db.read(_op)
+
+
+_KNOWLEDGE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+_KNOWLEDGE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_KNOWLEDGE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_KNOWLEDGE_SOURCE_TYPES = frozenset({"upload", "text"})
+_KNOWLEDGE_FORMATS = frozenset({"markdown", "text", "pdf", "json", "yaml"})
+_KNOWLEDGE_STATUSES = frozenset({"PENDING", "PROCESSING", "READY", "FAILED", "DELETED"})
+_MAX_KNOWLEDGE_METADATA_JSON_BYTES = 8192
+_MAX_KNOWLEDGE_ERROR_CHARS = 500
+_MAX_KNOWLEDGE_DISPLAY_NAME_CHARS = 200
+
+_ALLOWED_KNOWLEDGE_TRANSITIONS: Dict[str, frozenset[str]] = {
+    "PENDING": frozenset({"PROCESSING", "FAILED", "DELETED"}),
+    "PROCESSING": frozenset({"READY", "FAILED", "DELETED"}),
+    "READY": frozenset({"PROCESSING", "FAILED", "DELETED"}),
+    "FAILED": frozenset({"PROCESSING", "DELETED"}),
+    "DELETED": frozenset(),
+}
+
+
+def _sanitize_knowledge_error(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = _KNOWLEDGE_CTRL_RE.sub(" ", sanitize_error_message(str(raw))).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_KNOWLEDGE_ERROR_CHARS:
+        return cleaned[: _MAX_KNOWLEDGE_ERROR_CHARS - 3] + "..."
+    return cleaned
+
+
+def _normalize_document_id(document_id: str) -> str:
+    if not isinstance(document_id, str):
+        raise ValueError("document_id must be a string.")
+    if _KNOWLEDGE_CTRL_RE.search(document_id):
+        raise ValueError("document_id must not contain control characters.")
+    doc_id = document_id.strip()
+    if not _KNOWLEDGE_DOC_ID_RE.fullmatch(doc_id):
+        raise ValueError("Invalid knowledge document_id format.")
+    return doc_id
+
+
+def _normalize_optional_ref(value: Optional[str], label: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string.")
+    if _KNOWLEDGE_CTRL_RE.search(value):
+        raise ValueError(f"{label} must not contain control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must not be empty when provided.")
+    return cleaned
+
+
+def _serialize_bounded_metadata(metadata: Optional[Dict[str, Any]]) -> str:
+    if metadata is None:
+        return "{}"
+    if not isinstance(metadata, dict):
+        raise ValueError("Knowledge metadata must be a dictionary.")
+    scrubbed = sanitize_job_value(scrub_data_structure(metadata))
+    try:
+        serialized = json.dumps(scrubbed, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Knowledge metadata must be JSON-serializable: {exc}") from exc
+    if len(serialized.encode("utf-8")) > _MAX_KNOWLEDGE_METADATA_JSON_BYTES:
+        raise ValueError(
+            f"Serialized knowledge metadata exceeds maximum size of {_MAX_KNOWLEDGE_METADATA_JSON_BYTES} bytes."
+        )
+    return serialized
+
+
+def _validate_non_negative_int(value: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer.")
+    return value
+
+
+def _validate_expected_version(expected_version: Optional[int]) -> Optional[int]:
+    if expected_version is None:
+        return None
+    if (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 1
+    ):
+        raise ValueError("expected_version must be a positive integer.")
+    return expected_version
+
+
+class KnowledgeDocumentRepository:
+    """Authoritative SQLite catalog and lifecycle state store for indexed knowledge documents."""
+
+    _SORT_COLUMNS = {
+        "updated_at": "updated_at",
+        "created_at": "created_at",
+        "safe_filename": "safe_filename",
+        "chunk_count": "chunk_count",
+        "status": "status",
+    }
+
+    def __init__(self, db: DashboardDB) -> None:
+        self.db = db
+
+    def create_document(
+        self,
+        *,
+        document_id: str,
+        collection: str,
+        safe_filename: str,
+        display_name: str,
+        source_type: str,
+        file_format: str,
+        content_hash: str,
+        file_size_bytes: int,
+        character_count: int = 0,
+        status: str = "PENDING",
+        metadata: Optional[Dict[str, Any]] = None,
+        job_id: Optional[str] = None,
+        created_by: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Insert a new knowledge document catalog record in PENDING lifecycle state."""
+        doc_id = _normalize_document_id(document_id)
+        clean_col = validate_knowledge_collection_name(collection)
+        clean_filename = sanitize_knowledge_filename(safe_filename)
+
+        if not isinstance(display_name, str):
+            raise ValueError("display_name must be a string.")
+        if _KNOWLEDGE_CTRL_RE.search(display_name):
+            raise ValueError("display_name must not contain control characters.")
+        clean_display = _scrub_secrets(display_name).strip()
+        if not clean_display or len(clean_display) > _MAX_KNOWLEDGE_DISPLAY_NAME_CHARS:
+            raise ValueError(
+                f"display_name must be 1-{_MAX_KNOWLEDGE_DISPLAY_NAME_CHARS} characters."
+            )
+
+        clean_source_type = str(source_type).strip().lower() if isinstance(source_type, str) else ""
+        if clean_source_type not in _KNOWLEDGE_SOURCE_TYPES:
+            raise ValueError(
+                f"Unsupported source_type '{source_type}'. Allowed: {sorted(_KNOWLEDGE_SOURCE_TYPES)}"
+            )
+
+        clean_format = str(file_format).strip().lower() if isinstance(file_format, str) else ""
+        if clean_format not in _KNOWLEDGE_FORMATS:
+            raise ValueError(
+                f"Unsupported file_format '{file_format}'. Allowed: {sorted(_KNOWLEDGE_FORMATS)}"
+            )
+
+        clean_hash = str(content_hash).strip().lower() if isinstance(content_hash, str) else ""
+        if not _KNOWLEDGE_HASH_RE.fullmatch(clean_hash):
+            raise ValueError("content_hash must be a 64-character lowercase SHA-256 hex digest.")
+
+        safe_size = _validate_non_negative_int(file_size_bytes, "file_size_bytes")
+        safe_chars = _validate_non_negative_int(character_count, "character_count")
+
+        clean_status = str(status).strip().upper() if isinstance(status, str) else ""
+        if clean_status != "PENDING":
+            raise ValueError(
+                "New knowledge documents must initially be created in 'PENDING' status."
+            )
+
+        clean_job_id = _normalize_optional_ref(job_id, "job_id")
+        clean_created_by = _normalize_optional_ref(created_by, "created_by")
+        metadata_json = _serialize_bounded_metadata(metadata)
+        now = utcnow_iso()
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            dup_hash = conn.execute(
+                """
+                SELECT document_id, version FROM knowledge_documents
+                WHERE collection = ? AND content_hash = ? AND status != 'DELETED';
+                """,
+                (clean_col, clean_hash),
+            ).fetchone()
+            if dup_hash is not None:
+                raise ConcurrencyConflictError(
+                    str(dup_hash["document_id"]),
+                    expected=0,
+                    actual=int(dup_hash["version"]),
+                )
+
+            existing_id = conn.execute(
+                "SELECT document_id, version FROM knowledge_documents WHERE document_id = ?;",
+                (doc_id,),
+            ).fetchone()
+            if existing_id is not None:
+                raise ConcurrencyConflictError(
+                    doc_id,
+                    expected=0,
+                    actual=int(existing_id["version"]),
+                )
+
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_documents (
+                        document_id, collection, safe_filename, display_name, source_type,
+                        file_format, content_hash, file_size_bytes, character_count, chunk_count,
+                        status, version, metadata_json, error_summary, job_id,
+                        created_by, updated_by, deleted_by, created_at, updated_at, indexed_at, deleted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PENDING', 1, ?, NULL, ?, ?, ?, NULL, ?, ?, NULL, NULL);
+                    """,
+                    (
+                        doc_id,
+                        clean_col,
+                        clean_filename,
+                        clean_display,
+                        clean_source_type,
+                        clean_format,
+                        clean_hash,
+                        safe_size,
+                        safe_chars,
+                        metadata_json,
+                        clean_job_id,
+                        clean_created_by,
+                        clean_created_by,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc).lower()
+                if "foreign key" in msg:
+                    raise ValueError(
+                        "Referenced created_by user_id or job_id does not exist."
+                    ) from exc
+                raise ConcurrencyConflictError(doc_id, expected=0, actual=1) from exc
+
+            saved = conn.execute(
+                "SELECT * FROM knowledge_documents WHERE document_id = ?;",
+                (doc_id,),
+            ).fetchone()
+            return dict(saved)
+
+        return self.db.write(_op)
+
+    def get_by_id(
+        self,
+        document_id: str,
+        *,
+        include_deleted: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve a knowledge document record by ID."""
+        doc_id = _normalize_document_id(document_id)
+
+        def _op(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            sql = "SELECT * FROM knowledge_documents WHERE document_id = ?"
+            if not include_deleted:
+                sql += " AND status != 'DELETED'"
+            sql += ";"
+            row = conn.execute(sql, (doc_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+        return self.db.read(_op)
+
+    def get_by_content_hash(
+        self,
+        collection: str,
+        content_hash: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return active (non-DELETED) document matching (collection, content_hash), if any."""
+        clean_col = validate_knowledge_collection_name(collection)
+        if not isinstance(content_hash, str):
+            return None
+        clean_hash = content_hash.strip().lower()
+        if not _KNOWLEDGE_HASH_RE.fullmatch(clean_hash):
+            return None
+
+        def _op(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            row = conn.execute(
+                """
+                SELECT * FROM knowledge_documents
+                WHERE collection = ? AND content_hash = ? AND status != 'DELETED'
+                LIMIT 1;
+                """,
+                (clean_col, clean_hash),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self.db.read(_op)
+
+    def list_documents(
+        self,
+        *,
+        collection: Optional[str] = None,
+        status: Optional[str] = None,
+        file_format: Optional[str] = None,
+        search: Optional[str] = None,
+        include_deleted: bool = False,
+        sort_by: str = "updated_at",
+        sort_order: str = "desc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Query knowledge documents with parameterized filtering and bounded pagination."""
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if collection is not None:
+            clauses.append("collection = ?")
+            params.append(validate_knowledge_collection_name(collection))
+
+        if status is not None:
+            norm_status = str(status).strip().upper()
+            if norm_status not in _KNOWLEDGE_STATUSES:
+                raise ValueError(f"Unsupported knowledge document status '{status}'.")
+            if norm_status == "DELETED" and not include_deleted:
+                return [], 0
+            clauses.append("status = ?")
+            params.append(norm_status)
+        elif not include_deleted:
+            clauses.append("status != 'DELETED'")
+
+        if file_format is not None:
+            norm_fmt = str(file_format).strip().lower()
+            if norm_fmt not in _KNOWLEDGE_FORMATS:
+                raise ValueError(f"Unsupported file_format '{file_format}'.")
+            clauses.append("file_format = ?")
+            params.append(norm_fmt)
+
+        if search is not None and search.strip():
+            q_pat = f"%{_escape_like(search.strip().lower())}%"
+            clauses.append(
+                "(LOWER(display_name) LIKE ? ESCAPE '\\' "
+                "OR LOWER(safe_filename) LIKE ? ESCAPE '\\' "
+                "OR LOWER(document_id) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([q_pat, q_pat, q_pat])
+
+        if not isinstance(sort_order, str):
+            raise ValueError("sort_order must be a string ('asc' or 'desc').")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sort_col = self._SORT_COLUMNS.get(sort_by, "updated_at")
+        order_dir = "ASC" if sort_order.strip().lower() == "asc" else "DESC"
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("limit must be an integer.")
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise ValueError("offset must be an integer.")
+        safe_limit = max(1, min(limit, 200))
+        safe_offset = max(0, offset)
+
+        def _op(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any]], int]:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM knowledge_documents {where_sql};",
+                    tuple(params),
+                ).fetchone()["cnt"]
+            )
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_documents
+                {where_sql}
+                ORDER BY {sort_col} {order_dir}, document_id ASC
+                LIMIT ? OFFSET ?;
+                """,
+                tuple(params) + (safe_limit, safe_offset),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+        return self.db.read(_op)
+
+    def transition_status(
+        self,
+        document_id: str,
+        *,
+        to_status: str,
+        chunk_count: Optional[int] = None,
+        character_count: Optional[int] = None,
+        content_hash: Optional[str] = None,
+        error_summary: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        actor_user_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically validate and apply a lifecycle transition in SQLite."""
+        doc_id = _normalize_document_id(document_id)
+        target_status = str(to_status).strip().upper()
+        if target_status not in _KNOWLEDGE_STATUSES:
+            raise ValueError(f"Unsupported target status '{to_status}'.")
+
+        safe_expected_version = _validate_expected_version(expected_version)
+        clean_actor = _normalize_optional_ref(actor_user_id, "actor_user_id")
+        clean_job_id = _normalize_optional_ref(job_id, "job_id")
+
+        safe_chunks: Optional[int] = None
+        if chunk_count is not None:
+            safe_chunks = _validate_non_negative_int(chunk_count, "chunk_count")
+        safe_chars: Optional[int] = None
+        if character_count is not None:
+            safe_chars = _validate_non_negative_int(character_count, "character_count")
+        clean_hash: Optional[str] = None
+        if content_hash is not None:
+            if not isinstance(content_hash, str):
+                raise ValueError("content_hash must be a string.")
+            clean_hash = content_hash.strip().lower()
+            if not _KNOWLEDGE_HASH_RE.fullmatch(clean_hash):
+                raise ValueError(
+                    "content_hash must be a 64-character lowercase SHA-256 hex digest."
+                )
+        if target_status == "READY" and (safe_chunks is None or safe_chunks < 1):
+            raise ValueError("Cannot mark knowledge document READY with chunk_count < 1.")
+
+        safe_error = _sanitize_knowledge_error(error_summary)
+        now = utcnow_iso()
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM knowledge_documents WHERE document_id = ?;",
+                (doc_id,),
+            ).fetchone()
+            if row is None:
+                raise ResourceNotFoundError(doc_id)
+
+            current_version = int(row["version"])
+            if safe_expected_version is not None and current_version != safe_expected_version:
+                raise ConcurrencyConflictError(
+                    doc_id,
+                    expected=safe_expected_version,
+                    actual=current_version,
+                )
+
+            current_status = str(row["status"])
+            allowed_targets = _ALLOWED_KNOWLEDGE_TRANSITIONS.get(current_status, frozenset())
+            if target_status not in allowed_targets:
+                raise ValueError(
+                    f"Invalid lifecycle transition for document '{doc_id}': "
+                    f"{current_status} -> {target_status}."
+                )
+
+            if clean_hash is not None and target_status != "DELETED":
+                dup_other = conn.execute(
+                    """
+                    SELECT document_id, version FROM knowledge_documents
+                    WHERE collection = ? AND content_hash = ? AND status != 'DELETED' AND document_id != ?;
+                    """,
+                    (row["collection"], clean_hash, doc_id),
+                ).fetchone()
+                if dup_other is not None:
+                    raise ConcurrencyConflictError(
+                        str(dup_other["document_id"]),
+                        expected=0,
+                        actual=int(dup_other["version"]),
+                    )
+
+            if target_status == "FAILED":
+                next_chunks = safe_chunks if safe_chunks is not None else 0
+                next_indexed_at = None
+            elif target_status == "READY":
+                next_chunks = safe_chunks if safe_chunks is not None else int(row["chunk_count"])
+                next_indexed_at = now
+            else:
+                next_chunks = safe_chunks if safe_chunks is not None else int(row["chunk_count"])
+                next_indexed_at = row["indexed_at"]
+
+            next_chars = safe_chars if safe_chars is not None else int(row["character_count"])
+            next_hash = clean_hash if clean_hash is not None else str(row["content_hash"])
+            next_error = (
+                None
+                if target_status in ("PROCESSING", "READY", "DELETED")
+                else (safe_error or row["error_summary"] or "Knowledge document ingestion failed.")
+            )
+            next_deleted_at = now if target_status == "DELETED" else row["deleted_at"]
+            next_deleted_by = clean_actor if target_status == "DELETED" else row["deleted_by"]
+            next_updated_by = clean_actor if clean_actor is not None else row["updated_by"]
+            next_job_id = clean_job_id if clean_job_id is not None else row["job_id"]
+
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE knowledge_documents
+                    SET status = ?,
+                        version = version + 1,
+                        chunk_count = ?,
+                        character_count = ?,
+                        content_hash = ?,
+                        error_summary = ?,
+                        job_id = ?,
+                        updated_by = ?,
+                        deleted_by = ?,
+                        updated_at = ?,
+                        indexed_at = ?,
+                        deleted_at = ?
+                    WHERE document_id = ? AND version = ?;
+                    """,
+                    (
+                        target_status,
+                        next_chunks,
+                        next_chars,
+                        next_hash,
+                        next_error,
+                        next_job_id,
+                        next_updated_by,
+                        next_deleted_by,
+                        now,
+                        next_indexed_at,
+                        next_deleted_at,
+                        doc_id,
+                        current_version,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc).lower()
+                if "foreign key" in msg:
+                    raise ValueError("Invalid foreign key reference on status update.") from exc
+                raise ConcurrencyConflictError(doc_id, expected=current_version, actual=-1) from exc
+
+            if cur.rowcount != 1:
+                latest = conn.execute(
+                    "SELECT version FROM knowledge_documents WHERE document_id = ?;",
+                    (doc_id,),
+                ).fetchone()
+                actual_ver = int(latest["version"]) if latest is not None else -1
+                raise ConcurrencyConflictError(doc_id, expected=current_version, actual=actual_ver)
+
+            updated = conn.execute(
+                "SELECT * FROM knowledge_documents WHERE document_id = ?;",
+                (doc_id,),
+            ).fetchone()
+            return dict(updated)
+
+        return self.db.write(_op)
+
+    def mark_processing(
+        self,
+        document_id: str,
+        *,
+        character_count: Optional[int] = None,
+        content_hash: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        actor_user_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Transition document to PROCESSING before vector indexing starts."""
+        return self.transition_status(
+            document_id,
+            to_status="PROCESSING",
+            character_count=character_count,
+            content_hash=content_hash,
+            expected_version=expected_version,
+            actor_user_id=actor_user_id,
+            job_id=job_id,
+        )
+
+    def mark_ready(
+        self,
+        document_id: str,
+        *,
+        chunk_count: int,
+        expected_version: Optional[int] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Transition document from PROCESSING to READY after ChromaDB indexing succeeds."""
+        return self.transition_status(
+            document_id,
+            to_status="READY",
+            chunk_count=chunk_count,
+            expected_version=expected_version,
+            actor_user_id=actor_user_id,
+        )
+
+    def record_failure(
+        self,
+        document_id: str,
+        *,
+        error_summary: str,
+        chunk_count: Optional[int] = 0,
+        expected_version: Optional[int] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record sanitized failure summary and transition document to FAILED."""
+        return self.transition_status(
+            document_id,
+            to_status="FAILED",
+            chunk_count=chunk_count,
+            error_summary=error_summary,
+            expected_version=expected_version,
+            actor_user_id=actor_user_id,
+        )
+
+    def mark_deleted(
+        self,
+        document_id: str,
+        *,
+        expected_version: Optional[int] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Soft-delete document catalog entry (terminal status DELETED)."""
+        return self.transition_status(
+            document_id,
+            to_status="DELETED",
+            expected_version=expected_version,
+            actor_user_id=actor_user_id,
+        )
+
+    def update_chunk_count(
+        self,
+        document_id: str,
+        chunk_count: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Update chunk_count on an active (non-DELETED, non-PENDING) knowledge document."""
+        doc_id = _normalize_document_id(document_id)
+        safe_chunks = _validate_non_negative_int(chunk_count, "chunk_count")
+        safe_expected_version = _validate_expected_version(expected_version)
+        now = utcnow_iso()
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM knowledge_documents WHERE document_id = ?;",
+                (doc_id,),
+            ).fetchone()
+            if row is None:
+                raise ResourceNotFoundError(doc_id)
+            current_version = int(row["version"])
+            if safe_expected_version is not None and current_version != safe_expected_version:
+                raise ConcurrencyConflictError(
+                    doc_id,
+                    expected=safe_expected_version,
+                    actual=current_version,
+                )
+            current_status = str(row["status"])
+            if current_status in ("DELETED", "PENDING"):
+                raise ValueError(
+                    f"Cannot update chunk_count while document is in '{current_status}' state."
+                )
+            if current_status == "READY" and safe_chunks < 1:
+                raise ValueError("Cannot set chunk_count < 1 on a READY knowledge document.")
+
+            cur = conn.execute(
+                """
+                UPDATE knowledge_documents
+                SET chunk_count = ?, version = version + 1, updated_at = ?
+                WHERE document_id = ? AND version = ?;
+                """,
+                (safe_chunks, now, doc_id, current_version),
+            )
+            if cur.rowcount != 1:
+                latest = conn.execute(
+                    "SELECT version FROM knowledge_documents WHERE document_id = ?;",
+                    (doc_id,),
+                ).fetchone()
+                actual_ver = int(latest["version"]) if latest is not None else -1
+                raise ConcurrencyConflictError(doc_id, expected=current_version, actual=actual_ver)
+            return dict(
+                conn.execute(
+                    "SELECT * FROM knowledge_documents WHERE document_id = ?;",
+                    (doc_id,),
+                ).fetchone()
+            )
+
+        return self.db.write(_op)
+
+    def hard_delete(
+        self,
+        document_id: str,
+        *,
+        require_soft_deleted: bool = False,
+    ) -> bool:
+        """Permanently delete a document metadata row (optionally only after soft deletion)."""
+        doc_id = _normalize_document_id(document_id)
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            sql = "DELETE FROM knowledge_documents WHERE document_id = ?"
+            if require_soft_deleted:
+                sql += " AND status = 'DELETED'"
+            sql += ";"
+            cur = conn.execute(sql, (doc_id,))
+            return cur.rowcount == 1
+
+        return self.db.write(_op)
+
+    def recover_interrupted_documents(self) -> int:
+        """Transition interrupted PENDING/PROCESSING records to FAILED on startup recovery."""
+        now = utcnow_iso()
+
+        def _op(conn: sqlite3.Connection) -> int:
+            cur = conn.execute(
+                """
+                UPDATE knowledge_documents
+                SET status = 'FAILED',
+                    version = version + 1,
+                    chunk_count = 0,
+                    indexed_at = NULL,
+                    error_summary = 'Interrupted before vector indexing completed.',
+                    updated_at = ?
+                WHERE status IN ('PENDING', 'PROCESSING');
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
+        return self.db.write(_op)
+
+    def get_stats(self, *, collection: Optional[str] = None) -> Dict[str, Any]:
+        """Compute authoritative catalog counts, total chunks, and byte totals."""
+        clauses = ["status != 'DELETED'"]
+        params: List[Any] = []
+        if collection is not None:
+            clauses.append("collection = ?")
+            params.append(validate_knowledge_collection_name(collection))
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+
+        def _op(conn: sqlite3.Connection) -> Dict[str, Any]:
+            status_rows = conn.execute(
+                f"""
+                SELECT status, COUNT(*) AS cnt
+                FROM knowledge_documents
+                {where_sql}
+                GROUP BY status;
+                """,
+                tuple(params),
+            ).fetchall()
+            counts_by_status = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+            totals_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS active_documents,
+                    COALESCE(SUM(CASE WHEN status = 'READY' THEN chunk_count ELSE 0 END), 0) AS total_chunks,
+                    COALESCE(SUM(file_size_bytes), 0) AS total_bytes,
+                    COUNT(DISTINCT collection) AS collection_count
+                FROM knowledge_documents
+                {where_sql};
+                """,
+                tuple(params),
+            ).fetchone()
+            return {
+                "active_documents": int(totals_row["active_documents"]),
+                "total_chunks": int(totals_row["total_chunks"]),
+                "total_bytes": int(totals_row["total_bytes"]),
+                "collection_count": int(totals_row["collection_count"]),
+                "by_status": counts_by_status,
+            }
+
+        return self.db.read(_op)
+
+    def list_collection_summaries(
+        self, *, collection: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """List active collection metadata aggregates directly from SQLite catalog rows."""
+        clauses = ["status != 'DELETED'"]
+        params: List[Any] = []
+        if collection is not None:
+            clauses.append("collection = ?")
+            params.append(validate_knowledge_collection_name(collection))
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+
+        def _op(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    collection,
+                    COUNT(*) AS active_documents,
+                    COALESCE(SUM(CASE WHEN status = 'READY' THEN 1 ELSE 0 END), 0) AS ready_documents,
+                    COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending_documents,
+                    COALESCE(SUM(CASE WHEN status = 'PROCESSING' THEN 1 ELSE 0 END), 0) AS processing_documents,
+                    COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_documents,
+                    COALESCE(SUM(CASE WHEN status = 'READY' THEN chunk_count ELSE 0 END), 0) AS total_chunks,
+                    COALESCE(SUM(file_size_bytes), 0) AS total_bytes
+                FROM knowledge_documents
+                {where_sql}
+                GROUP BY collection
+                ORDER BY collection ASC;
+                """,
+                tuple(params),
+            ).fetchall()
+            return [
+                {
+                    "collection": str(r["collection"]),
+                    "active_documents": int(r["active_documents"]),
+                    "ready_documents": int(r["ready_documents"]),
+                    "pending_documents": int(r["pending_documents"]),
+                    "processing_documents": int(r["processing_documents"]),
+                    "failed_documents": int(r["failed_documents"]),
+                    "total_chunks": int(r["total_chunks"]),
+                    "total_bytes": int(r["total_bytes"]),
+                }
+                for r in rows
+            ]
 
         return self.db.read(_op)

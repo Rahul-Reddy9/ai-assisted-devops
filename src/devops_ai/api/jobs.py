@@ -90,6 +90,7 @@ class _ManagedJobHandle:
     future: Optional[Future] = None
     queue_timer: Optional[threading.Timer] = None
     exec_timer: Optional[threading.Timer] = None
+    on_aborted: Optional[Callable[[], None]] = None
 
 
 class JobManager:
@@ -138,6 +139,7 @@ class JobManager:
         payload: Optional[Dict[str, Any]] = None,
         execution_timeout_seconds: Optional[float] = None,
         queue_timeout_seconds: Optional[float] = None,
+        on_aborted: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Persist a new queued job and schedule bounded background execution."""
         exec_timeout = float(
@@ -180,7 +182,7 @@ class JobManager:
             )
 
             ctx = JobContext(job_id=job_id, _repo=self.repo)
-            handle = _ManagedJobHandle(ctx=ctx)
+            handle = _ManagedJobHandle(ctx=ctx, on_aborted=on_aborted)
             self._handles[job_id] = handle
 
             queue_timer = threading.Timer(
@@ -196,6 +198,15 @@ class JobManager:
             queue_timer.start()
             return row
 
+    @staticmethod
+    def _invoke_on_aborted(callback: Optional[Callable[[], None]]) -> None:
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:
+            logger.warning(f"Queued job abort callback failed: {sanitize_error_message(str(exc))}")
+
     def _expire_queued_job(self, job_id: str) -> None:
         """Expire a job ONLY if removed from executor queue before execution began."""
         with self._lock:
@@ -203,13 +214,17 @@ class JobManager:
             if handle is None or self._shutdown:
                 return
             future = handle.future
+            on_aborted = handle.on_aborted
 
         if future is not None and future.cancel():
+            with self._lock:
+                popped = self._handles.pop(job_id, None)
+            if popped is None:
+                return
+            self._invoke_on_aborted(on_aborted)
             expired = self.repo.expire_queued(job_id, utcnow_iso())
             if expired:
                 logger.warning(f"Background job '{job_id}' expired while queued.")
-            with self._lock:
-                self._handles.pop(job_id, None)
 
     def _handle_execution_timeout(self, job_id: str) -> None:
         """Enforce execution deadline against running jobs while respecting accepted cancellations."""
@@ -326,6 +341,8 @@ class JobManager:
         if row["status"] in ("succeeded", "failed", "cancelled"):
             raise ConcurrencyConflictError(job_id, expected=0, actual=1)
 
+        cancelled_row: Optional[Dict[str, Any]] = None
+        aborted_cb: Optional[Callable[[], None]] = None
         with self._lock:
             handle = self._handles.get(job_id)
             if row["status"] == "queued" and handle is not None:
@@ -334,11 +351,15 @@ class JobManager:
                 if handle.future is not None and handle.future.cancel():
                     cancelled_row = self.repo.mark_cancelled_queued(job_id, utcnow_iso())
                     if cancelled_row is not None:
+                        aborted_cb = handle.on_aborted
                         self._handles.pop(job_id, None)
-                        return cancelled_row
 
-            if handle is not None:
+            if cancelled_row is None and handle is not None:
                 handle.ctx.cancel_event.set()
+
+        if cancelled_row is not None:
+            self._invoke_on_aborted(aborted_cb)
+            return cancelled_row
 
         updated = self.repo.mark_cancel_requested_running(job_id)
         if updated is None:
@@ -363,6 +384,7 @@ class JobManager:
                     self.repo.mark_cancelled_queued(job_id, utcnow_iso())
                 except Exception:
                     pass
+                self._invoke_on_aborted(handle.on_aborted)
             else:
                 try:
                     self.repo.mark_cancel_requested_running(job_id)
