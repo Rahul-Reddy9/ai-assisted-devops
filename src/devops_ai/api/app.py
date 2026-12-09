@@ -20,7 +20,7 @@ from devops_ai.api.deps import APIContainer
 from devops_ai.api.jobs import JobNotFoundError, JobQueueFullError
 from devops_ai.api.routes import v1_router
 from devops_ai.api.schemas import ErrorDetail, ErrorResponse
-from devops_ai.api.security import sanitize_error_message
+from devops_ai.api.security import sanitize_error_message, strip_host_paths
 from devops_ai.core.config import Settings, get_settings
 from devops_ai.core.exceptions import (
     AgentLimitExceededError,
@@ -426,7 +426,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     "RAG error request_id=%s code=%s detail=%s",
                     getattr(request.state, "request_id", "unknown"),
                     exc.code,
-                    sanitize_error_message(exc.message),
+                    strip_host_paths(exc.message),
                 )
                 client_message = safe_rag_msg
         return _error_response(

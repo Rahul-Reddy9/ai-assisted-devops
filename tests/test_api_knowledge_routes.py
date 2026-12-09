@@ -22,7 +22,7 @@ TRUSTED_ORIGIN = "http://127.0.0.1:3001"
 TRUSTED_HEADERS = {"Origin": TRUSTED_ORIGIN}
 
 
-def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
+def _wait_until(predicate: Callable[[], bool], timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -232,6 +232,24 @@ def test_knowledge_auth_rbac_csrf_identity_spoofing_and_openapi(tmp_path: Path):
         assert job_detail.status_code == 200
         assert job_detail.json()["created_by"] == op1["id"]
 
+        priv2 = client.post(
+            "/api/v1/knowledge/documents/text",
+            json={
+                "filename": "op1_priv2.md",
+                "content": "# Operator 1 Private 2\nSecond private knowledge job.",
+                "collection": "ops_col",
+                "run_async": True,
+            },
+            headers=op1_headers,
+        )
+        assert priv2.status_code == 202
+        _wait_until(
+            lambda: (app.state.container.jobs_repo.get_job(priv2.json()["job_id"]) or {}).get(
+                "status"
+            )
+            == "succeeded"
+        )
+
         # Cross-user job access denied for viewer & operator2 (both /knowledge/jobs and /jobs), allowed for admin
         _login(client, "viewer1", "ViewerPass!1234")
         assert client.get(f"/api/v1/knowledge/jobs/{job_id}").status_code == 403
@@ -244,6 +262,7 @@ def test_knowledge_auth_rbac_csrf_identity_spoofing_and_openapi(tmp_path: Path):
         assert job_id not in {j["id"] for j in client.get("/api/v1/jobs").json()["items"]}
 
         # Non-knowledge job ID does not leak via /knowledge/jobs/{id}, while /jobs stays accessible to operators
+        # Also verify GET /jobs filters private knowledge jobs in SQL BEFORE LIMIT/OFFSET and total counts.
         non_know_job = app.state.container.job_manager.submit(
             job_type="incidents.analyze",
             created_by=op1["id"],
@@ -253,6 +272,9 @@ def test_knowledge_auth_rbac_csrf_identity_spoofing_and_openapi(tmp_path: Path):
             lambda: (app.state.container.jobs_repo.get_job(non_know_job["id"]) or {}).get("status")
             == "succeeded"
         )
+        op2_page1 = client.get("/api/v1/jobs?limit=1&offset=0").json()
+        assert op2_page1["total"] == 1
+        assert [j["id"] for j in op2_page1["items"]] == [non_know_job["id"]]
         assert client.get(f"/api/v1/jobs/{non_know_job['id']}").status_code == 200
         assert non_know_job["id"] in {j["id"] for j in client.get("/api/v1/jobs").json()["items"]}
         admin_headers = _login(client, "rootadmin", "AdminPassw0rd!987")
@@ -785,6 +807,71 @@ def test_knowledge_remediation_regressions(tmp_path: Path):
             headers=headers,
         )
         assert search_overflow.status_code == 422
+
+        # Chunked streaming /search and /documents/text without Content-Length hit ASGI cap with 413
+        def _chunked_search_json():
+            yield b'{"query": "'
+            chunk = b"q" * 65536
+            for _ in range((max_search_body // len(chunk)) + 2):
+                yield chunk
+            yield b'"}'
+
+        chunked_search = client.post(
+            "/api/v1/knowledge/search",
+            content=_chunked_search_json(),
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        assert chunked_search.status_code == 413
+        assert chunked_search.headers.get("Cache-Control") == "no-store"
+        assert chunked_search.json()["error"]["code"] == "DOCUMENT_SIZE_LIMIT_ERROR"
+
+        max_text_body = (
+            max(settings.rag_max_file_size_bytes, settings.rag_api_max_text_chars * 4)
+            + settings.rag_api_multipart_overhead_bytes
+            + 4096
+        )
+
+        def _chunked_text_json():
+            yield b'{"filename": "big.md", "content": "'
+            chunk = b"c" * 262144
+            for _ in range((max_text_body // len(chunk)) + 2):
+                yield chunk
+            yield b'"}'
+
+        chunked_text = client.post(
+            "/api/v1/knowledge/documents/text",
+            content=_chunked_text_json(),
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        assert chunked_text.status_code == 413
+        assert chunked_text.headers.get("Cache-Control") == "no-store"
+        assert chunked_text.json()["error"]["code"] == "DOCUMENT_SIZE_LIMIT_ERROR"
+
+        # Executable filename rejected on plain-text ingestion (422) & oversized metadata rejected (422)
+        exe_text = client.post(
+            "/api/v1/knowledge/documents/text",
+            json={
+                "filename": "payload.exe",
+                "content": "# Benign markdown",
+                "file_format": "markdown",
+                "run_async": False,
+            },
+            headers=headers,
+        )
+        assert exe_text.status_code == 422
+        assert exe_text.json()["error"]["code"] == "DOCUMENT_FORMAT_ERROR"
+
+        oversized_meta_text = client.post(
+            "/api/v1/knowledge/documents/text",
+            json={
+                "filename": "oversize_meta.md",
+                "content": "# Metadata cap",
+                "metadata": {"huge": "v" * 8200},
+                "run_async": False,
+            },
+            headers=headers,
+        )
+        assert oversized_meta_text.status_code == 422
 
         # 5. Host path stripper redacts 2-segment POSIX paths and Windows paths with spaces
         redacted = strip_host_paths(

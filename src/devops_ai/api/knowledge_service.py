@@ -17,6 +17,7 @@ from devops_ai.api.db import (
     AuditLogRepository,
     KnowledgeDocumentRepository,
     _normalize_document_id,
+    _serialize_bounded_metadata,
 )
 from devops_ai.api.jobs import JobCancelledException, JobContext, JobManager
 from devops_ai.api.security import (
@@ -28,6 +29,7 @@ from devops_ai.api.security import (
 )
 from devops_ai.core.config import Settings
 from devops_ai.core.exceptions import (
+    ChunkingError,
     ConcurrencyConflictError,
     ConfigurationError,
     DocumentFormatError,
@@ -46,6 +48,7 @@ from devops_ai.core.logging import (
 from devops_ai.rag.chunker import SmartChunker
 from devops_ai.rag.embeddings import BaseEmbeddingProvider, get_embedding_provider
 from devops_ai.rag.extractors import (
+    PROHIBITED_EXTENSIONS,
     _BoundedSafeLoader,
     _validate_yaml_expansion,
     get_extractor,
@@ -202,7 +205,9 @@ class KnowledgeService:
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
-            logger.warning(f"Unable to remove temporary knowledge staging file: {exc}")
+            logger.warning(
+                f"Unable to remove temporary knowledge staging file: {strip_host_paths(str(exc))}"
+            )
 
     @staticmethod
     def _parse_text_format(file_format: str) -> DocumentFormat:
@@ -237,6 +242,19 @@ class KnowledgeService:
                 "Failed to prepare server staging directory.", source="staging"
             ) from exc
 
+    def _validate_custom_metadata(self, metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Validate dictionary shape, key count, and bounded UTF-8 JSON size for metadata."""
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, dict):
+            raise ValueError("Knowledge metadata must be a dictionary.")
+        if len(metadata) > self.settings.rag_api_max_metadata_keys:
+            raise ValueError(
+                f"Metadata may contain at most {self.settings.rag_api_max_metadata_keys} keys."
+            )
+        _serialize_bounded_metadata(metadata)
+        return dict(metadata)
+
     def _validate_upload_metadata_and_format(
         self,
         *,
@@ -268,13 +286,7 @@ class KnowledgeService:
                     limit=self.settings.rag_max_file_size_bytes,
                 )
 
-        if metadata is not None:
-            if not isinstance(metadata, dict):
-                raise ValueError("Knowledge metadata must be a dictionary.")
-            if len(metadata) > self.settings.rag_api_max_metadata_keys:
-                raise ValueError(
-                    f"Metadata may contain at most {self.settings.rag_api_max_metadata_keys} keys."
-                )
+        self._validate_custom_metadata(metadata)
 
         return clean_col, safe_filename, doc_format
 
@@ -391,6 +403,13 @@ class KnowledgeService:
         clean_col = validate_knowledge_collection_name(collection)
         safe_filename = sanitize_knowledge_filename(filename)
 
+        ext = Path(safe_filename).suffix.lower()
+        if ext in PROHIBITED_EXTENSIONS:
+            raise DocumentFormatError(
+                f"File extension '{ext}' is an executable or code script and is strictly prohibited from RAG document ingestion",
+                format_type=ext,
+            )
+
         if doc_format == DocumentFormat.PDF:
             raise DocumentFormatError(
                 "PDF format requires binary file upload rather than plain-text ingestion",
@@ -403,15 +422,7 @@ class KnowledgeService:
                 format_type=doc_format.value,
             )
 
-        if metadata is not None:
-            if not isinstance(metadata, dict):
-                raise ValueError("Knowledge metadata must be a dictionary.")
-            if len(metadata) > self.settings.rag_api_max_metadata_keys:
-                raise ValueError(
-                    f"Metadata may contain at most {self.settings.rag_api_max_metadata_keys} keys."
-                )
-
-        extracted_meta: Dict[str, Any] = dict(metadata) if metadata else {}
+        extracted_meta = self._validate_custom_metadata(metadata)
         extracted_text = content
         if doc_format == DocumentFormat.JSON:
             try:
@@ -643,7 +654,7 @@ class KnowledgeService:
 
     @staticmethod
     def _sanitize_re_raised_exception(exc: Exception, safe_filename: str) -> Exception:
-        """Strip host filesystem paths from typed exceptions before propagating to JobManager or callers."""
+        """Strip host filesystem paths from exceptions before propagating to JobManager or callers."""
         if isinstance(exc, DocumentIngestionError):
             return DocumentIngestionError(
                 "Document extraction or ingestion failed.", source=safe_filename
@@ -655,6 +666,29 @@ class KnowledgeService:
                 "Vector store operation failed.",
                 store_name=getattr(exc, "store_name", "chroma"),
             )
+        if isinstance(exc, EmbeddingProviderError):
+            raw_detail = exc.message
+            prefix = f"Embedding provider '{exc.provider}' error: "
+            if raw_detail.startswith(prefix):
+                raw_detail = raw_detail[len(prefix) :]
+            return EmbeddingProviderError(
+                strip_host_paths(raw_detail), provider=getattr(exc, "provider", "unknown")
+            )
+        if isinstance(exc, ChunkingError):
+            raw_detail = exc.message
+            prefix = f"Chunking error on document '{exc.doc_id}': "
+            if raw_detail.startswith(prefix):
+                raw_detail = raw_detail[len(prefix) :]
+            return ChunkingError(
+                strip_host_paths(raw_detail), doc_id=getattr(exc, "doc_id", "unknown")
+            )
+        if isinstance(exc, OSError):
+            return DocumentIngestionError(
+                "Internal storage I/O operation failed.", source=safe_filename
+            )
+        cleaned = strip_host_paths(str(exc))
+        if cleaned != str(exc):
+            return RuntimeError(cleaned)
         return exc
 
     def _record_cancelled_or_failed(
@@ -700,6 +734,13 @@ class KnowledgeService:
             error_summary="Ingestion cancelled or expired while queued.",
         )
 
+    def _retire_provisional_pending(self, document_id: str) -> None:
+        """Cleanly remove a still-PENDING provisional upload record after skip or race loss."""
+        with self._get_doc_lock(document_id):
+            provisional = self.doc_repo.get_by_id(document_id)
+            if provisional is not None and provisional["status"] == "PENDING":
+                self.doc_repo.hard_delete(document_id)
+
     def _run_upload_worker(
         self,
         *,
@@ -712,6 +753,7 @@ class KnowledgeService:
         custom_metadata: Dict[str, Any],
         on_duplicate: str,
         expected_version: int,
+        is_provisional: bool = False,
         actor_user_id: Optional[str],
         ctx: Optional[JobContext],
     ) -> Dict[str, Any]:
@@ -746,24 +788,32 @@ class KnowledgeService:
 
             existing = self.doc_repo.get_by_content_hash(collection, normalized_hash)
             if existing is not None and existing["document_id"] != active_doc_id:
-                # Retire provisional PENDING wrapper cleanly so catalog never carries orphan duplicates.
-                with self._get_doc_lock(active_doc_id):
-                    provisional = self.doc_repo.get_by_id(active_doc_id)
-                    if provisional is not None and provisional["status"] == "PENDING":
-                        self.doc_repo.hard_delete(active_doc_id)
-
+                existing_id = str(existing["document_id"])
                 if existing["status"] == "READY" and on_duplicate == "skip":
+                    if is_provisional:
+                        self._retire_provisional_pending(active_doc_id)
                     return {
                         "duplicate": True,
                         "status": "SKIPPED",
                         "document": self._format_document_record(existing),
                     }
                 if existing["status"] == "FAILED":
-                    active_doc_id = str(existing["document_id"])
-                    active_expected_version = int(existing["version"])
+                    if is_provisional:
+                        # Preserve the active document_id returned in HTTP 202 and retire stale FAILED row.
+                        self._cleanup_vectors_safe(collection, existing_id)
+                        with self._get_doc_lock(existing_id):
+                            stale = self.doc_repo.get_by_id(existing_id)
+                            if stale is not None and stale["status"] == "FAILED":
+                                self.doc_repo.hard_delete(existing_id)
+                    else:
+                        self._retire_provisional_pending(active_doc_id)
+                        active_doc_id = existing_id
+                        active_expected_version = int(existing["version"])
                 else:
+                    if is_provisional:
+                        self._retire_provisional_pending(active_doc_id)
                     raise ConcurrencyConflictError(
-                        str(existing["document_id"]),
+                        existing_id,
                         expected=0,
                         actual=int(existing["version"]),
                     )
@@ -805,7 +855,9 @@ class KnowledgeService:
             logger.info("Knowledge upload job cancelled cleanly doc_id=%s", active_doc_id)
             raise
         except ConcurrencyConflictError:
-            # Lost an optimistic race to another worker; do not disturb the winning worker's vectors.
+            # Lost an optimistic race to another worker; retire only our provisional PENDING row.
+            if is_provisional:
+                self._retire_provisional_pending(document_id)
             raise
         except Exception as exc:
             summary = self._safe_error_summary(exc)
@@ -898,6 +950,7 @@ class KnowledgeService:
                     custom_metadata=dict(metadata) if metadata else {},
                     on_duplicate=on_duplicate,
                     expected_version=expected_ver,
+                    is_provisional=created_new,
                     actor_user_id=actor_user_id,
                     ctx=ctx,
                 )
@@ -990,7 +1043,7 @@ class KnowledgeService:
         )
 
         try:
-            skip_res, doc_row, _ = self._resolve_or_create_document(
+            skip_res, doc_row, created_new = self._resolve_or_create_document(
                 collection=clean_col,
                 safe_filename=safe_filename,
                 display_name=display_name or safe_filename,
@@ -1018,6 +1071,7 @@ class KnowledgeService:
                 custom_metadata=dict(metadata) if metadata else {},
                 on_duplicate=on_duplicate,
                 expected_version=int(doc_row["version"]),
+                is_provisional=created_new,
                 actor_user_id=actor_user_id,
                 ctx=None,
             )

@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, TypeVar
 import uuid
 
 from devops_ai.api.security import (
@@ -757,7 +757,11 @@ class JobRepository:
         status: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        excluded_private_job_types: Optional[Iterable[str]] = None,
+        private_owner_user_id: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
+        private_types = [str(jt) for jt in (excluded_private_job_types or ()) if str(jt)]
+
         def _op(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any]], int]:
             clauses: List[str] = []
             params: List[Any] = []
@@ -767,6 +771,11 @@ class JobRepository:
             if status:
                 clauses.append("status = ?")
                 params.append(status)
+            if private_types and private_owner_user_id:
+                placeholders = ", ".join("?" for _ in private_types)
+                clauses.append(f"(job_type NOT IN ({placeholders}) OR created_by = ?)")
+                params.extend(private_types)
+                params.append(private_owner_user_id)
             where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = int(
                 conn.execute(f"SELECT COUNT(*) FROM jobs {where_sql};", tuple(params)).fetchone()[0]

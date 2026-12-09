@@ -846,3 +846,145 @@ def test_concurrent_ingestion_and_deletion_stress(tmp_path: Path):
     assert all(r["status"] == "READY" for r in rows)
     assert registry.get_store("conc_ops").count() == sum(r["chunk_count"] for r in rows)
     assert list(staging.glob("*")) == []
+
+
+def test_async_cancel_before_start_and_normalized_hash_races(tmp_path: Path):
+    """Verify on_aborted runs on pre-start cancel, 202 ID survives FAILED retry, and errors scrub paths."""
+    service, db, doc_repo, _, jm, user, staging, _ = _setup_service(
+        tmp_path / "race_fixes", with_jobs=True, max_workers=1, max_queued=6
+    )
+    user2 = UserRepository(db).create_user("op_know_two", "OperatorKnow!5678", role="operator")
+    assert jm is not None
+    try:
+        # 1. Cancel-before-start race: future.cancel() returns False, worker sees ctx.is_cancelled()
+        blocker_entered = threading.Event()
+        blocker_release = threading.Event()
+
+        def _blocker(ctx):
+            blocker_entered.set()
+            blocker_release.wait(timeout=3.0)
+            return {"ok": True}
+
+        jm.submit(job_type="incidents.analyze", created_by=user["id"], fn=_blocker)
+        assert blocker_entered.wait(timeout=3.0)
+
+        race_bytes = b"# Cancel Before Start\nMust invoke on_aborted.\n"
+        sub = service.submit_upload_ingestion(
+            filename="cancel_race.md",
+            content_stream=io.BytesIO(race_bytes),
+            actor_user_id=user["id"],
+        )
+        race_job_id = sub["job_id"]
+        race_doc_id = sub["document"]["document_id"]
+        with jm._lock:
+            handle = jm._handles[race_job_id]
+        with patch.object(handle.future, "cancel", return_value=False):
+            jm.cancel_job(race_job_id)
+
+        blocker_release.set()
+        _wait_until(lambda: (jm.repo.get_job(race_job_id) or {}).get("status") == "cancelled")
+        assert list(staging.glob("*")) == []
+        failed_row = doc_repo.get_by_id(race_doc_id)
+        assert failed_row is not None and failed_row["status"] == "FAILED"
+
+        # Identical content can now be re-ingested cleanly without 409 conflict
+        retry_ok = service.ingest_upload(
+            filename="cancel_race.md",
+            content_stream=io.BytesIO(race_bytes),
+            actor_user_id=user["id"],
+        )
+        assert retry_ok["status"] == "READY"
+
+        # 2. Async CRLF upload over existing FAILED LF doc preserves 202 document_id and uploader ownership
+        fail_embed = EmbeddingProviderError(
+            r"Failed connecting C:\secret\ca.pem", provider="ollama"
+        )
+        with patch.object(service._embedding_provider, "embed_batch", side_effect=fail_embed):
+            with pytest.raises(EmbeddingProviderError):
+                service.ingest_upload(
+                    filename="old_lf.md",
+                    content_stream=io.BytesIO(b"# Failed Target\nNormalized body line.\n"),
+                    collection="retry_norm",
+                    actor_user_id=user["id"],
+                )
+        with patch.object(service._embedding_provider, "embed_batch", side_effect=fail_embed):
+            err_job = service.submit_upload_ingestion(
+                filename="fail_path_scrub.md",
+                content_stream=io.BytesIO(b"# Path Scrub Check\nVerify job DB scrubbing.\n"),
+                collection="scrub_col",
+                actor_user_id=user["id"],
+            )
+            _wait_until(
+                lambda: (jm.repo.get_job(err_job["job_id"]) or {}).get("status") == "failed"
+            )
+        stored_job = jm.repo.get_job(err_job["job_id"])
+        assert stored_job is not None
+        assert "ca.pem" not in (stored_job["error_message"] or "")
+        assert "[PATH]" in (stored_job["error_message"] or "")
+
+        async_retry = service.submit_upload_ingestion(
+            filename="new_crlf.md",
+            content_stream=io.BytesIO(b"# Failed Target\r\nNormalized body line.\r\n"),
+            collection="retry_norm",
+            actor_user_id=user2["id"],
+        )
+        _wait_until(
+            lambda: (jm.repo.get_job(async_retry["job_id"]) or {}).get("status") == "succeeded"
+        )
+        retry_doc = doc_repo.get_by_id(async_retry["document"]["document_id"])
+        assert retry_doc is not None
+        assert retry_doc["status"] == "READY"
+        assert retry_doc["created_by"] == user2["id"]
+        assert retry_doc["safe_filename"] == "new_crlf.md"
+        assert retry_doc["job_id"] == async_retry["job_id"]
+        # Old FAILED row was retired (retry_norm still has 0 failed rows)
+        assert doc_repo.list_documents(collection="retry_norm", status="FAILED")[1] == 0
+    finally:
+        jm.shutdown(wait=True)
+
+    # 3. Concurrent async uploads with differing raw bytes & identical normalized hash clean loser PENDING
+    conc_srv, _, conc_repo, conc_jm, conc_staging, conc_user, _, _ = _setup_service(
+        tmp_path / "conc_norm_race", with_jobs=True, max_workers=2, max_queued=6
+    )
+    assert conc_jm is not None
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+        orig_embed = conc_srv._embedding_provider.embed_batch
+
+        class _SyncEmbedder(MockEmbeddingProvider):
+            def embed_batch(self, texts):
+                entered.set()
+                release.wait(timeout=3.0)
+                return orig_embed(texts)
+
+        conc_srv._embedding_provider = _SyncEmbedder(dimension=32)
+        s1 = conc_srv.submit_upload_ingestion(
+            filename="lf.md",
+            content_stream=io.BytesIO(b"# Shared Body\nLine A.\n"),
+            collection="race_norm_col",
+            on_duplicate="conflict",
+            actor_user_id=conc_user["id"],
+        )
+        assert entered.wait(timeout=3.0)
+        s2 = conc_srv.submit_upload_ingestion(
+            filename="crlf.md",
+            content_stream=io.BytesIO(b"# Shared Body\r\nLine A.\r\n"),
+            collection="race_norm_col",
+            on_duplicate="conflict",
+            actor_user_id=conc_user["id"],
+        )
+        release.set()
+        _wait_until(
+            lambda: (
+                (conc_jm.repo.get_job(s1["job_id"]) or {}).get("status") in ("succeeded", "failed")
+            )
+            and (
+                (conc_jm.repo.get_job(s2["job_id"]) or {}).get("status") in ("succeeded", "failed")
+            )
+        )
+        assert conc_repo.list_documents(collection="race_norm_col", status="PENDING")[1] == 0
+        assert conc_repo.list_documents(collection="race_norm_col", status="READY")[1] == 1
+        assert list(conc_staging.glob("*")) == []
+    finally:
+        conc_jm.shutdown(wait=True)

@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Optional
 import uuid
 
 from devops_ai.api.db import DashboardDB, JobRepository, utcnow_iso
-from devops_ai.api.security import sanitize_error_message, sanitize_job_value
+from devops_ai.api.security import sanitize_job_value, strip_host_paths
 from devops_ai.core.exceptions import (
     ConcurrencyConflictError,
     DevOpsAIError,
@@ -205,7 +205,7 @@ class JobManager:
         try:
             callback()
         except Exception as exc:
-            logger.warning(f"Queued job abort callback failed: {sanitize_error_message(str(exc))}")
+            logger.warning(f"Queued job abort callback failed: {strip_host_paths(str(exc))}")
 
     def _expire_queued_job(self, job_id: str) -> None:
         """Expire a job ONLY if removed from executor queue before execution began."""
@@ -263,6 +263,10 @@ class JobManager:
 
         ctx.start(deadline_mono)
         if ctx.is_cancelled():
+            with self._lock:
+                cancelled_handle = self._handles.pop(job_id, None)
+            aborted_cb = cancelled_handle.on_aborted if cancelled_handle is not None else None
+            self._invoke_on_aborted(aborted_cb)
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=False,
@@ -271,8 +275,6 @@ class JobManager:
                 finished_at=utcnow_iso(),
                 cancelled=True,
             )
-            with self._lock:
-                self._handles.pop(job_id, None)
             return
 
         exec_timer = threading.Timer(
@@ -309,7 +311,7 @@ class JobManager:
                 finished_at=utcnow_iso(),
             )
         except JobCancelledException as exc:
-            err_msg = sanitize_error_message(str(exc))[:MAX_JOB_ERROR_CHARS]
+            err_msg = strip_host_paths(str(exc))[:MAX_JOB_ERROR_CHARS]
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=False,
@@ -319,7 +321,7 @@ class JobManager:
                 cancelled=True,
             )
         except Exception as exc:
-            scrubbed = sanitize_error_message(str(exc))[:MAX_JOB_ERROR_CHARS]
+            scrubbed = strip_host_paths(str(exc))[:MAX_JOB_ERROR_CHARS]
             self.repo.finalize_running(
                 job_id=job_id,
                 succeeded=False,

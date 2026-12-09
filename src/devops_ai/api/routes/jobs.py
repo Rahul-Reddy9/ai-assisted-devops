@@ -82,17 +82,20 @@ def list_jobs(
 ) -> JobListResponse:
     """List background jobs (viewers and non-admin operators never see other users' knowledge jobs)."""
     scoped_owner = user.user_id if user.role == "viewer" else None
+    private_types = _KNOWLEDGE_PRIVATE_JOB_TYPES if user.role == "operator" else None
+    private_owner = user.user_id if user.role == "operator" else None
     rows, total = container.jobs_repo.list_jobs(
         created_by=scoped_owner,
         status=status,
         limit=limit,
         offset=offset,
+        excluded_private_job_types=private_types,
+        private_owner_user_id=private_owner,
     )
     visible_rows = [r for r in rows if not _is_restricted_knowledge_job(r, user)]
-    hidden_count = len(rows) - len(visible_rows)
     return JobListResponse(
         items=[_row_to_job_response(r) for r in visible_rows],
-        total=max(0, total - hidden_count),
+        total=total,
         limit=limit,
         offset=offset,
     )

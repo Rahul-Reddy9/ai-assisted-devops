@@ -497,6 +497,24 @@ def resolve_allowed_formats(allowed_extensions: list[str]) -> set[DocumentFormat
     return allowed_formats
 
 
+PROHIBITED_EXTENSIONS = frozenset(
+    {
+        ".exe",
+        ".dll",
+        ".so",
+        ".bin",
+        ".sh",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".py",
+        ".rb",
+        ".js",
+        ".ts",
+    }
+)
+
+
 def get_extractor(
     file_path: Union[str, Path],
     max_pdf_pages: Optional[int] = None,
@@ -511,21 +529,7 @@ def get_extractor(
     ext = path.suffix.lower()
 
     # Block executable or script file extensions strictly
-    prohibited_extensions = {
-        ".exe",
-        ".dll",
-        ".so",
-        ".bin",
-        ".sh",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".py",
-        ".rb",
-        ".js",
-        ".ts",
-    }
-    if ext in prohibited_extensions:
+    if ext in PROHIBITED_EXTENSIONS:
         raise DocumentFormatError(
             f"File extension '{ext}' is an executable or code script and is strictly prohibited from RAG document ingestion",
             format_type=ext,
