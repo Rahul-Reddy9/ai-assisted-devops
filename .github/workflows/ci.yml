@@ -131,9 +131,17 @@ jobs:
       - name: Run Dependency Security Audit
         # Explicitly ignore verified upstream ChromaDB advisories that currently lack PyPI fixes.
         # Note: DevOps AI uses ChromaDB exclusively as an embedded local file vector store, not a network server.
+        # Temporary exclusion for transitive orjson advisories (PYSEC-2026-4403..4406):
+        # - orjson is introduced transitively by ChromaDB and has no patched upstream release yet.
+        # - The application uses ChromaDB strictly for embedded local storage rather than its HTTP server/client paths.
+        # - Accepted temporary residual risk (not a security fix); reassess immediately when an upstream fix or dependency change is available.
         run: |
           pip-audit --progress-spinner off \
             --ignore-vuln PYSEC-2026-311 \
             --ignore-vuln PYSEC-2026-3813 \
             --ignore-vuln PYSEC-2026-3814 \
-            --ignore-vuln PYSEC-2026-3815
+            --ignore-vuln PYSEC-2026-3815 \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
