@@ -482,9 +482,8 @@ def test_knowledge_ingestion_validation_errors_duplicates_and_queue_full(tmp_pat
         # Sanitized job failure exposes no traceback or raw tmp_path filesystem path
         class _BadPathEmbedder(MockEmbeddingProvider):
             def embed_batch(self, texts):
-                raise RuntimeError(
-                    f"Crash reading {tmp_path}\\secret.key Traceback (most recent call last):"
-                )
+                bad_file = tmp_path / "secret.key"
+                raise RuntimeError(f"Crash reading {bad_file} Traceback (most recent call last):")
 
         app.state.container.knowledge_service._embedding_provider = _BadPathEmbedder(dimension=64)
         fail_job_resp = client.post(

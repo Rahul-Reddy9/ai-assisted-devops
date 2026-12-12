@@ -22,6 +22,7 @@ from devops_ai.api.security import (
     clamp_knowledge_top_k,
     permissions_for_role,
     sanitize_knowledge_filename,
+    strip_host_paths,
     validate_knowledge_collection_name,
     validate_knowledge_filter_metadata,
 )
@@ -143,13 +144,23 @@ def test_knowledge_rbac_csrf_origin_and_no_store_enforcement(tmp_path: Path):
         assert r_read.headers.get("Cache-Control") == "no-store"
         assert r_read.headers.get("X-Content-Type-Options") == "nosniff"
         assert r_read.headers.get("X-Frame-Options") == "DENY"
-        assert client.post("/api/v1/knowledge/_probe/write", headers=viewer_headers).status_code == 403
-        assert client.delete("/api/v1/knowledge/_probe/delete", headers=viewer_headers).status_code == 403
-        assert client.post("/api/v1/knowledge/_probe/admin", headers=viewer_headers).status_code == 403
+        assert (
+            client.post("/api/v1/knowledge/_probe/write", headers=viewer_headers).status_code == 403
+        )
+        assert (
+            client.delete("/api/v1/knowledge/_probe/delete", headers=viewer_headers).status_code
+            == 403
+        )
+        assert (
+            client.post("/api/v1/knowledge/_probe/admin", headers=viewer_headers).status_code == 403
+        )
 
         # Operator: read/write/delete allowed; CSRF & Origin enforced; admin rejected
         op_csrf = _login_user(client, "operator1", "OperatorPass!1234")
-        assert client.post("/api/v1/knowledge/_probe/write", headers=TRUSTED_HEADERS).status_code == 403
+        assert (
+            client.post("/api/v1/knowledge/_probe/write", headers=TRUSTED_HEADERS).status_code
+            == 403
+        )
         assert (
             client.post(
                 "/api/v1/knowledge/_probe/write",
@@ -159,13 +170,17 @@ def test_knowledge_rbac_csrf_origin_and_no_store_enforcement(tmp_path: Path):
         )
         op_headers = {**TRUSTED_HEADERS, "X-CSRF-Token": op_csrf}
         assert client.post("/api/v1/knowledge/_probe/write", headers=op_headers).status_code == 200
-        assert client.delete("/api/v1/knowledge/_probe/delete", headers=op_headers).status_code == 200
+        assert (
+            client.delete("/api/v1/knowledge/_probe/delete", headers=op_headers).status_code == 200
+        )
         assert client.post("/api/v1/knowledge/_probe/admin", headers=op_headers).status_code == 403
 
         # Admin: admin operation permitted
         admin_csrf = _login_user(client, "rootadmin", "StrongPassw0rd!987")
         admin_headers = {**TRUSTED_HEADERS, "X-CSRF-Token": admin_csrf}
-        assert client.post("/api/v1/knowledge/_probe/admin", headers=admin_headers).status_code == 200
+        assert (
+            client.post("/api/v1/knowledge/_probe/admin", headers=admin_headers).status_code == 200
+        )
 
 
 def test_rag_exception_to_http_mapping_and_path_secret_sanitization(tmp_path: Path):
@@ -332,3 +347,24 @@ def test_knowledge_security_input_validators():
     for bad_k in (0, -3, True):
         with pytest.raises(ValueError):
             clamp_knowledge_top_k(bad_k, default_top_k=5, max_top_k=50)
+
+
+def test_strip_host_paths_preserves_urls_and_redacts_mixed_separators():
+    """Verify URL schemes survive path scrubbing while Windows, POSIX, and mixed paths are redacted."""
+    url_msg = strip_host_paths(
+        "Timeout reaching http://testuser:testpass@host:11434/api?token=abc, retrying https://proxy:8443/v1"
+    )
+    assert "http://host:11434, retrying" in url_msg
+    assert "https://proxy:8443" in url_msg
+    assert "testuser" not in url_msg
+    assert "testpass" not in url_msg
+    assert "token=abc" not in url_msg
+    assert "[PATH]" not in url_msg
+
+    mixed = strip_host_paths(
+        "Crash reading /tmp/pytest-of-runner/pytest-0/run0\\secret.key and C:/Program Files/App/key.pem"
+    )
+    assert "secret.key" not in mixed
+    assert "Program Files" not in mixed
+    assert "key.pem" not in mixed
+    assert mixed.count("[PATH]") == 2

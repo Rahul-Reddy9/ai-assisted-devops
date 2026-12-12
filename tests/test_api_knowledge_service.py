@@ -943,7 +943,7 @@ def test_async_cancel_before_start_and_normalized_hash_races(tmp_path: Path):
         jm.shutdown(wait=True)
 
     # 3. Concurrent async uploads with differing raw bytes & identical normalized hash clean loser PENDING
-    conc_srv, _, conc_repo, conc_jm, conc_staging, conc_user, _, _ = _setup_service(
+    conc_srv, _, conc_repo, _, conc_jm, conc_user, conc_staging, _ = _setup_service(
         tmp_path / "conc_norm_race", with_jobs=True, max_workers=2, max_queued=6
     )
     assert conc_jm is not None

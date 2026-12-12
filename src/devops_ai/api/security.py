@@ -511,7 +511,7 @@ class LoginRateLimiter:
 
 _EMBEDDED_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s'\"<>]+")
 _HOST_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[/\\][^\s'\"]+(?:\s+(?!(?:at|in|on|from|for|with|and|or)\b)[^\s'\"]+)*|(?<![:\w])(?:/[A-Za-z0-9._-]+){2,})"
+    r"(?:(?<![A-Za-z0-9_.-])[A-Za-z]:(?:/(?!/)|\\)[^\s'\"]+(?:\s+(?!(?:at|in|on|from|for|with|and|or)\b)[^\s'\"]+)*|(?<![:/\w])(?:/[A-Za-z0-9._-]+)(?:[/\\][A-Za-z0-9._-]+)+)"
 )
 
 
