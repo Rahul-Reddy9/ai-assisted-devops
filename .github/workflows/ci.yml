@@ -122,11 +122,11 @@ jobs:
           cache: "pip"
 
       - name: Install Project & Security Auditing Tool
-        # Audit core + [observability] extras matching the production Dockerfile install surface.
+        # Audit core + [observability,api,full] extras to cover container runtime, FastAPI APIs, and full AI stack.
         run: |
           python -m pip install --upgrade pip "setuptools>=84.1.0"
           python -m pip install pip-audit
-          python -m pip install -e ".[observability]"
+          python -m pip install -e ".[observability]" -e ".[api,full]"
 
       - name: Run Dependency Security Audit
         # Explicitly ignore verified upstream ChromaDB advisories that currently lack PyPI fixes.
@@ -145,3 +145,7 @@ jobs:
             --ignore-vuln PYSEC-2026-4404 \
             --ignore-vuln PYSEC-2026-4405 \
             --ignore-vuln PYSEC-2026-4406
+
+      - name: Run Frontend Production Dependency Audit
+        working-directory: frontend
+        run: npm audit --omit=dev
