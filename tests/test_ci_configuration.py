@@ -158,6 +158,10 @@ def test_security_job_configuration(ci_workflow: dict):
         "PYSEC-2026-3813",
         "PYSEC-2026-3814",
         "PYSEC-2026-3815",
+        "PYSEC-2026-4403",
+        "PYSEC-2026-4404",
+        "PYSEC-2026-4405",
+        "PYSEC-2026-4406",
     }
     found_ignored = set(re.findall(r"--ignore-vuln\s+([A-Z0-9-]+)", audit_cmd))
     assert found_ignored == expected_ignored, (
