@@ -257,7 +257,7 @@ class Settings(BaseSettings):
     )
     rag_vector_store: str = Field(
         default="chroma",
-        description="Vector storage backend ('chroma')",
+        description="Vector storage backend ('chroma' or 'sqlite_vec')",
     )
     rag_vector_store_path: str = Field(
         default="./data/vector_store",
@@ -605,7 +605,7 @@ class Settings(BaseSettings):
     @field_validator("rag_vector_store")
     @classmethod
     def validate_vector_store(cls, v: str) -> str:
-        allowed = {"chroma"}
+        allowed = {"chroma", "sqlite_vec"}
         lowered = v.strip().lower()
         if lowered not in allowed:
             raise ValueError(
