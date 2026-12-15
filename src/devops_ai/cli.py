@@ -88,6 +88,7 @@ from devops_ai.rag.evaluation import (
     get_builtin_evaluation_dataset,
     load_evaluation_dataset,
 )
+from devops_ai.rag.vector_store.backup import backup_sqlite_vec, restore_sqlite_vec
 from devops_ai.rag.vector_store.migration import MigrationStatus, VectorStoreMigrator
 
 app = typer.Typer(
@@ -1982,7 +1983,7 @@ def migrate_rag_store(
                     f"[bold]Status:[/bold] {escape(mig_rep.status.value)}\n"
                     f"[bold]Migrated:[/bold] {mig_rep.migrated_count}/{mig_rep.total_source_records}\n"
                     f"[bold]Batches:[/bold] {mig_rep.batch_count}\n"
-                    f"[bold]Duration:[/bold] {mig_rep.duration_seconds:.3f}s",
+                    f"[bold]Duration:[/bold] {mig_rep.duration_seconds:.3f}s ({mig_rep.chunks_per_second:.1f} chunks/s)",
                     title="[bold cyan]RAG Migration Complete[/bold cyan]",
                 )
             )
@@ -1993,6 +1994,83 @@ def migrate_rag_store(
     except Exception as exc:
         safe_msg = escape(_sanitize_cli_text(str(exc)))
         console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="Migration Error"))
+        raise typer.Exit(code=1)
+
+
+@rag_app.command("backup")
+def backup_rag_store(
+    collection: str = typer.Option(..., "--collection", "-c", help="SQLite-vec collection name."),
+    source_dir: Path = typer.Option(..., "--source-dir", help="SQLite-vec collection directory."),
+    backup_dir: Path = typer.Option(
+        ..., "--backup-dir", help="Target directory for backup snapshot."
+    ),
+    backup_name: Optional[str] = typer.Option(
+        None, "--name", help="Optional backup filename (must not already exist)."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Output backup report as JSON."),
+) -> None:
+    """Create a verified online SQLite-vec backup snapshot."""
+    try:
+        rep = backup_sqlite_vec(
+            source_dir=source_dir,
+            backup_dir=backup_dir,
+            collection_name=collection,
+            backup_name=backup_name,
+        )
+        if json_output:
+            typer.echo(rep.model_dump_json(indent=2))
+        else:
+            console.print(
+                Panel(
+                    f"[bold]Collection:[/bold] {escape(rep.collection_name)}\n"
+                    f"[bold]Chunks:[/bold] {rep.chunk_count}\n"
+                    f"[bold]Size:[/bold] {rep.size_bytes} bytes\n"
+                    f"[bold]Integrity:[/bold] {rep.integrity_ok}\n"
+                    f"[bold]Duration:[/bold] {rep.duration_seconds:.3f}s",
+                    title="[bold cyan]SQLite-vec Backup Complete[/bold cyan]",
+                )
+            )
+    except Exception as exc:
+        safe_msg = escape(_sanitize_cli_text(str(exc)))
+        console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="Backup Error"))
+        raise typer.Exit(code=1)
+
+
+@rag_app.command("restore")
+def restore_rag_store(
+    collection: str = typer.Option(..., "--collection", "-c", help="SQLite-vec collection name."),
+    backup_file: Path = typer.Option(
+        ..., "--backup-file", help="Path to verified backup .sqlite3 file."
+    ),
+    destination_dir: Path = typer.Option(
+        ...,
+        "--destination-dir",
+        help="Clean destination directory (will not overwrite existing DB).",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Output restore report as JSON."),
+) -> None:
+    """Restore a verified SQLite-vec backup into a clean destination directory."""
+    try:
+        rep = restore_sqlite_vec(
+            backup_file=backup_file,
+            destination_dir=destination_dir,
+            collection_name=collection,
+        )
+        if json_output:
+            typer.echo(rep.model_dump_json(indent=2))
+        else:
+            console.print(
+                Panel(
+                    f"[bold]Collection:[/bold] {escape(rep.collection_name)}\n"
+                    f"[bold]Restored Chunks:[/bold] {rep.restored_count}\n"
+                    f"[bold]Integrity:[/bold] {rep.integrity_ok}\n"
+                    f"[bold]Duration:[/bold] {rep.duration_seconds:.3f}s",
+                    title="[bold cyan]SQLite-vec Restore Complete[/bold cyan]",
+                )
+            )
+    except Exception as exc:
+        safe_msg = escape(_sanitize_cli_text(str(exc)))
+        console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="Restore Error"))
         raise typer.Exit(code=1)
 
 
