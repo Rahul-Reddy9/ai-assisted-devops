@@ -13,15 +13,17 @@ import sqlite3
 import struct
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from devops_ai.core.exceptions import VectorStoreError
-from devops_ai.core.logging import scrub_secrets
+from devops_ai.core.logging import get_logger, scrub_secrets
 from devops_ai.rag.models import DocumentChunk
 from devops_ai.rag.vector_store.sqlite_vec import SQLiteVecVectorStore
+
+logger = get_logger("rag.vector_store.migration")
 
 CHECKPOINT_SCHEMA_VERSION = 1
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -231,8 +233,10 @@ class MigrationReport(BaseModel):
     batch_count: int = Field(default=0, ge=0)
     batch_size: int = Field(gt=0)
     duration_seconds: float = Field(default=0.0, ge=0.0)
+    chunks_per_second: float = Field(default=0.0, ge=0.0)
     checkpoint_path: Optional[str] = Field(default=None)
     verification: Optional[MigrationVerificationReport] = Field(default=None)
+    failed_stage: Optional[str] = Field(default=None)
     error: Optional[str] = Field(default=None)
     started_at: str = Field(min_length=1)
     completed_at: Optional[str] = Field(default=None)
@@ -691,24 +695,29 @@ class VectorStoreMigrator:
         dest_store: SQLiteVecVectorStore,
         checkpoint: Optional[MigrationCheckpoint],
         checkpoint_dir: Optional[Path],
+        progress_callback: Optional[Callable[[int, int, int, int], None]] = None,
     ) -> Tuple[int, int, Optional[Path]]:
         """Execute paginated source reads and destination writes with optional checkpointing."""
         migrated_count = checkpoint.migrated_count if checkpoint is not None else 0
         batch_count = 0
+        total_batches = math.ceil(total_records / batch_size) if total_records > 0 else 0
         saved_ckpt_path: Optional[Path] = (
             resolve_checkpoint_path(checkpoint_dir, checkpoint.checkpoint_id)
             if (checkpoint is not None and checkpoint_dir is not None)
             else None
         )
+        current_stage = "init"
 
         try:
             if total_records > 0 and start_offset < total_records:
                 import chromadb
 
+                current_stage = "source_open"
                 client = chromadb.PersistentClient(path=str(Path(source_path).resolve()))
                 collection = client.get_collection(name=collection_name)
 
                 for offset in range(start_offset, total_records, batch_size):
+                    current_stage = "source_read"
                     try:
                         raw_batch = collection.get(
                             limit=batch_size,
@@ -721,14 +730,17 @@ class VectorStoreMigrator:
                             store_name="migration",
                         ) from exc
 
+                    current_stage = "batch_reconstruct"
                     chunks, vectors = self._reconstruct_batch(raw_batch, dimension)
                     if not chunks:
                         break
+                    current_stage = "destination_write"
                     dest_store.add_chunks(chunks, vectors)
                     migrated_count = dest_store.count()
                     batch_count += 1
 
                     if checkpoint is not None and checkpoint_dir is not None:
+                        current_stage = "checkpoint_save"
                         checkpoint.last_committed_offset = offset + len(chunks)
                         checkpoint.migrated_count = migrated_count
                         checkpoint.last_migrated_chunk_id = chunks[-1].chunk_id
@@ -738,7 +750,10 @@ class VectorStoreMigrator:
                         saved_ckpt_path = save_checkpoint(
                             checkpoint, checkpoint_dir, allow_overwrite_same_id=True
                         )
+                    if progress_callback is not None:
+                        progress_callback(batch_count, total_batches, migrated_count, total_records)
 
+            current_stage = "count_verification"
             dest_total = dest_store.count()
             if dest_total != total_records:
                 raise VectorStoreError(
@@ -747,6 +762,7 @@ class VectorStoreMigrator:
                 )
 
             if checkpoint is not None and checkpoint_dir is not None:
+                current_stage = "checkpoint_complete"
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 checkpoint.status = MigrationStatus.COMPLETED
                 checkpoint.error = None
@@ -759,15 +775,18 @@ class VectorStoreMigrator:
 
             return dest_total, batch_count, saved_ckpt_path
         except Exception as exc:
+            logger.error(
+                f"Migration failed at stage '{current_stage}' for collection '{collection_name}': {scrub_secrets(str(exc))}"
+            )
             if checkpoint is not None and checkpoint_dir is not None:
                 checkpoint.status = MigrationStatus.FAILED
-                checkpoint.error = scrub_secrets(str(exc))
+                checkpoint.error = scrub_secrets(f"[{current_stage}] {exc}")
                 checkpoint.updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 save_checkpoint(checkpoint, checkpoint_dir, allow_overwrite_same_id=True)
             if isinstance(exc, VectorStoreError):
                 raise
             raise VectorStoreError(
-                f"Migration batch execution failed: {scrub_secrets(str(exc))}",
+                f"Migration batch execution failed at stage '{current_stage}': {scrub_secrets(str(exc))}",
                 store_name="migration",
             ) from exc
 
@@ -780,6 +799,7 @@ class VectorStoreMigrator:
         batch_size: int = 500,
         checkpoint_dir: Optional[Path] = None,
         checkpoint_id: Optional[str] = None,
+        progress_callback: Optional[Callable[[int, int, int, int], None]] = None,
     ) -> MigrationReport:
         """Migrate all records from a ChromaDB collection to SQLite-vec in batches."""
         started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -857,6 +877,12 @@ class VectorStoreMigrator:
                 dest_store=dest_store,
                 checkpoint=ckpt,
                 checkpoint_dir=checkpoint_dir,
+                progress_callback=progress_callback,
+            )
+            elapsed_s = max(time.perf_counter() - t0, 1e-6)
+            cps = round(migrated_count / elapsed_s, 1) if migrated_count > 0 else 0.0
+            logger.info(
+                f"Completed migration '{migration_id}' for '{safe_col}': {migrated_count} chunks in {round(elapsed_s, 3)}s ({cps} chunks/s)"
             )
             completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
             return MigrationReport(
@@ -868,7 +894,8 @@ class VectorStoreMigrator:
                 migrated_count=migrated_count,
                 batch_count=batch_count,
                 batch_size=batch_size,
-                duration_seconds=round(time.perf_counter() - t0, 4),
+                duration_seconds=round(elapsed_s, 4),
+                chunks_per_second=cps,
                 checkpoint_path=str(saved_ckpt_path) if saved_ckpt_path else None,
                 started_at=started_at,
                 completed_at=completed_at,
@@ -884,6 +911,7 @@ class VectorStoreMigrator:
         checkpoint_id: str,
         source_path: Optional[Path] = None,
         destination_path: Optional[Path] = None,
+        progress_callback: Optional[Callable[[int, int, int, int], None]] = None,
     ) -> MigrationReport:
         """Resume an interrupted ChromaDB -> SQLite-vec migration from a valid checkpoint."""
         t0 = time.perf_counter()
@@ -1011,7 +1039,7 @@ class VectorStoreMigrator:
 
             migrated_count, batch_count, saved_ckpt_path = self._run_batches(
                 source_path=src_dir,
-                collection_name=ckpt.collection_name,
+                collection_name=safe_col,
                 dimension=ckpt.dimension,
                 total_records=source_total,
                 batch_size=ckpt.batch_size,
@@ -1019,6 +1047,12 @@ class VectorStoreMigrator:
                 dest_store=dest_store,
                 checkpoint=ckpt,
                 checkpoint_dir=checkpoint_dir,
+                progress_callback=progress_callback,
+            )
+            elapsed_s = max(time.perf_counter() - t0, 1e-6)
+            cps = round(migrated_count / elapsed_s, 1) if migrated_count > 0 else 0.0
+            logger.info(
+                f"Resumed migration '{ckpt.checkpoint_id}' completed for '{safe_col}': {migrated_count} chunks in {round(elapsed_s, 3)}s"
             )
             completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
             return MigrationReport(
@@ -1030,7 +1064,8 @@ class VectorStoreMigrator:
                 migrated_count=migrated_count,
                 batch_count=batch_count,
                 batch_size=ckpt.batch_size,
-                duration_seconds=round(time.perf_counter() - t0, 4),
+                duration_seconds=round(elapsed_s, 4),
+                chunks_per_second=cps,
                 checkpoint_path=str(saved_ckpt_path) if saved_ckpt_path else None,
                 started_at=ckpt.started_at,
                 completed_at=completed_at,
@@ -1185,9 +1220,28 @@ class VectorStoreMigrator:
                     f"Record count mismatch: source={source_count}, destination={destination_count}."
                 )
 
-            # Read all source records in paginated batches
-            src_records: Dict[str, Dict[str, Any]] = {}
+            # Stream IDs + per-batch comparisons with O(batch_size * dim) vector memory
+            dst_ids: set[str] = set()
+            dst_dups: List[str] = []
+            for row in conn.execute("SELECT chunk_id FROM chunks;"):
+                cid_s = str(row["chunk_id"])
+                if cid_s in dst_ids:
+                    dst_dups.append(cid_s)
+                else:
+                    dst_ids.add(cid_s)
+
+            src_ids: set[str] = set()
             src_dups: List[str] = []
+            doc_id_mismatches = 0
+            content_mismatches = 0
+            hash_mismatches = 0
+            metadata_mismatches = 0
+            embedding_mismatches = 0
+            common_count = 0
+            sample_candidates: List[Tuple[str, List[float], Optional[List[float]]]] = []
+            sample_step = max(1, source_count // sample_queries) if sample_queries > 0 else 0
+            global_idx = 0
+
             for offset in range(0, source_count, batch_size):
                 raw_batch = collection.get(
                     limit=batch_size,
@@ -1198,58 +1252,95 @@ class VectorStoreMigrator:
                 docs = raw_batch.get("documents") or []
                 embs = raw_batch.get("embeddings")
                 metas = raw_batch.get("metadatas") or []
-                for idx, cid in enumerate(ids):
-                    cid_s = str(cid)
-                    if cid_s in src_records:
+                if not ids:
+                    continue
+
+                batch_id_strs = [str(cid) for cid in ids]
+                unique_batch_ids = list(
+                    dict.fromkeys(cid for cid in batch_id_strs if cid in dst_ids)
+                )
+                dst_batch: Dict[str, Dict[str, Any]] = {}
+                if unique_batch_ids:
+                    placeholders = ", ".join("?" for _ in unique_batch_ids)
+                    for row in conn.execute(
+                        f"""
+                        SELECT c.chunk_id, c.document_id, c.source_path, c.source_filename,
+                               c.chunk_index, c.total_chunks, c.content, c.content_hash,
+                               c.metadata_json, v.embedding
+                        FROM chunks c
+                        LEFT JOIN chunk_vectors v ON v.rowid = c.id
+                        WHERE c.chunk_id IN ({placeholders});
+                        """,
+                        tuple(unique_batch_ids),
+                    ):
+                        cid_s = str(row["chunk_id"])
+                        blob = row["embedding"]
+                        d_vec: Optional[List[float]] = None
+                        if isinstance(blob, (bytes, bytearray)) and len(blob) == dest_dim * 4:
+                            d_vec = list(struct.unpack(f"{dest_dim}f", blob))
+                        dst_batch[cid_s] = {
+                            "document_id": str(row["document_id"]),
+                            "source_path": str(row["source_path"]),
+                            "source_filename": str(row["source_filename"]),
+                            "chunk_index": int(row["chunk_index"]),
+                            "total_chunks": int(row["total_chunks"]),
+                            "content": str(row["content"]),
+                            "content_hash": str(row["content_hash"]),
+                            "metadata": json.loads(row["metadata_json"]),
+                            "embedding": d_vec,
+                        }
+
+                for idx, cid_s in enumerate(batch_id_strs):
+                    if cid_s in src_ids:
                         src_dups.append(cid_s)
+                        global_idx += 1
                         continue
-                    src_records[cid_s] = {
-                        "content": docs[idx] if idx < len(docs) else None,
-                        "embedding": (
+                    src_ids.add(cid_s)
+                    d = dst_batch.get(cid_s)
+                    if d is not None:
+                        common_count += 1
+                        s_content = docs[idx] if idx < len(docs) else None
+                        s_meta = metas[idx] if idx < len(metas) and metas[idx] is not None else {}
+                        s_vec = (
                             [float(x) for x in embs[idx]]
                             if embs is not None and idx < len(embs) and embs[idx] is not None
                             else None
-                        ),
-                        "metadata": metas[idx]
-                        if idx < len(metas) and metas[idx] is not None
-                        else {},
-                    }
+                        )
+                        if s_meta.get("document_id") != d["document_id"]:
+                            doc_id_mismatches += 1
+                        if s_content != d["content"]:
+                            content_mismatches += 1
+                        if s_meta.get("content_hash") != d["content_hash"]:
+                            hash_mismatches += 1
+                        if (
+                            s_meta.get("chunk_index") != d["chunk_index"]
+                            or s_meta.get("total_chunks") != d["total_chunks"]
+                            or s_meta.get("character_count") != len(d["content"])
+                            or s_meta.get("source_path") != d["source_path"]
+                            or s_meta.get("source_filename") != d["source_filename"]
+                            or self._normalize_meta_for_compare(s_meta)
+                            != self._normalize_meta_for_compare(d["metadata"])
+                        ):
+                            metadata_mismatches += 1
 
-            # Read all destination records + vectors read-only
-            dst_records: Dict[str, Dict[str, Any]] = {}
-            dst_dups: List[str] = []
-            dst_rows = conn.execute(
-                """
-                SELECT c.chunk_id, c.document_id, c.source_path, c.source_filename,
-                       c.chunk_index, c.total_chunks, c.content, c.content_hash,
-                       c.metadata_json, v.embedding
-                FROM chunks c
-                LEFT JOIN chunk_vectors v ON v.rowid = c.id;
-                """
-            ).fetchall()
-            for row in dst_rows:
-                cid_s = str(row["chunk_id"])
-                if cid_s in dst_records:
-                    dst_dups.append(cid_s)
-                    continue
-                blob = row["embedding"]
-                vec: Optional[List[float]] = None
-                if isinstance(blob, (bytes, bytearray)) and len(blob) == dest_dim * 4:
-                    vec = list(struct.unpack(f"{dest_dim}f", blob))
-                dst_records[cid_s] = {
-                    "document_id": str(row["document_id"]),
-                    "source_path": str(row["source_path"]),
-                    "source_filename": str(row["source_filename"]),
-                    "chunk_index": int(row["chunk_index"]),
-                    "total_chunks": int(row["total_chunks"]),
-                    "content": str(row["content"]),
-                    "content_hash": str(row["content_hash"]),
-                    "metadata": json.loads(row["metadata_json"]),
-                    "embedding": vec,
-                }
+                        d_vec = d["embedding"]
+                        if (
+                            s_vec is None
+                            or d_vec is None
+                            or len(s_vec) != len(d_vec)
+                            or not all(abs(a - b) <= vector_tolerance for a, b in zip(s_vec, d_vec))
+                        ):
+                            embedding_mismatches += 1
 
-            src_ids = set(src_records.keys())
-            dst_ids = set(dst_records.keys())
+                        if (
+                            sample_queries > 0
+                            and len(sample_candidates) < sample_queries
+                            and s_vec is not None
+                            and (global_idx % sample_step == 0)
+                        ):
+                            sample_candidates.append((cid_s, s_vec, d_vec))
+                    global_idx += 1
+
             missing_chunk_ids = sorted(src_ids - dst_ids)
             extra_chunk_ids = sorted(dst_ids - src_ids)
             chunk_ids_match = (
@@ -1261,47 +1352,6 @@ class VectorStoreMigrator:
                 issues.append(f"Extra destination chunk IDs: {extra_chunk_ids[:10]}")
             if src_dups or dst_dups:
                 issues.append("Duplicate chunk IDs detected.")
-
-            doc_id_mismatches = 0
-            content_mismatches = 0
-            hash_mismatches = 0
-            metadata_mismatches = 0
-            embedding_mismatches = 0
-
-            common_ids = sorted(src_ids & dst_ids)
-            for cid in common_ids:
-                s = src_records[cid]
-                d = dst_records[cid]
-                s_meta = s["metadata"]
-                d_meta = d["metadata"]
-
-                if s_meta.get("document_id") != d["document_id"]:
-                    doc_id_mismatches += 1
-                if s["content"] != d["content"]:
-                    content_mismatches += 1
-                if s_meta.get("content_hash") != d["content_hash"]:
-                    hash_mismatches += 1
-
-                if (
-                    s_meta.get("chunk_index") != d["chunk_index"]
-                    or s_meta.get("total_chunks") != d["total_chunks"]
-                    or s_meta.get("character_count") != len(d["content"])
-                    or s_meta.get("source_path") != d["source_path"]
-                    or s_meta.get("source_filename") != d["source_filename"]
-                    or self._normalize_meta_for_compare(s_meta)
-                    != self._normalize_meta_for_compare(d_meta)
-                ):
-                    metadata_mismatches += 1
-
-                s_vec = s["embedding"]
-                d_vec = d["embedding"]
-                if (
-                    s_vec is None
-                    or d_vec is None
-                    or len(s_vec) != len(d_vec)
-                    or not all(abs(a - b) <= vector_tolerance for a, b in zip(s_vec, d_vec))
-                ):
-                    embedding_mismatches += 1
 
             document_ids_match = doc_id_mismatches == 0
             content_hashes_match = (content_mismatches == 0) and (hash_mismatches == 0)
@@ -1325,20 +1375,13 @@ class VectorStoreMigrator:
             retrieval_smoke_passed = True
             if (
                 sample_queries > 0
-                and common_ids
+                and sample_candidates
                 and dimensions_match
                 and destination_count > 0
                 and source_count > 0
             ):
-                step = max(1, len(common_ids) // sample_queries)
-                sample_ids = [common_ids[i] for i in range(0, len(common_ids), step)][
-                    :sample_queries
-                ]
                 k_probe = min(5, destination_count)
-                for q_cid in sample_ids:
-                    q_vec = src_records[q_cid]["embedding"]
-                    if q_vec is None:
-                        continue
+                for q_cid, q_vec, d_vec in sample_candidates:
                     retrieval_queries_checked += 1
                     c_res = collection.query(query_embeddings=[q_vec], n_results=k_probe)
                     c_ids = list((c_res.get("ids") or [[]])[0])
@@ -1361,9 +1404,7 @@ class VectorStoreMigrator:
                             f"Empty retrieval result for sample chunk '{q_cid}'."
                         )
                     elif q_cid not in s_ids:
-                        # Allow tied top-k cutoff only if q_cid's own stored vector is tied at the cutoff distance
                         cutoff_dist = float(s_rows[-1]["distance"])
-                        d_vec = dst_records.get(q_cid, {}).get("embedding")
                         q_norm = math.sqrt(sum(x * x for x in q_vec))
                         d_norm = math.sqrt(sum(x * x for x in d_vec)) if d_vec is not None else 0.0
                         if d_vec is None or q_norm == 0.0 or d_norm == 0.0:
@@ -1400,7 +1441,7 @@ class VectorStoreMigrator:
                 source_count=source_count,
                 destination_count=destination_count,
                 counts_match=counts_match,
-                verified_sample_size=len(common_ids),
+                verified_sample_size=common_count,
                 chunk_ids_match=chunk_ids_match,
                 document_ids_match=document_ids_match,
                 content_hashes_match=content_hashes_match,

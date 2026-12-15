@@ -1340,3 +1340,63 @@ See [`SECURITY.md`](SECURITY.md) for the vulnerability reporting policy and arti
 - **Hardened HTTP & Timeout Controls:** Background probes enforce strict timeouts, while the observability HTTP server ([`server.py`](src/devops_ai/observability/server.py)) applies `10.0s` socket timeouts, bounded request concurrency (`max_concurrent_requests = 32` returning `503`), sanitized `500` responses, and `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` headers.
 - **Strict URL Validation & Secret Redaction:** Ollama constructors and `Settings` validate `http://` and `https://` URLs via `validate_http_url()`. `/readyz` (`redact_url_credentials()`), structured logging (`_scrub_secrets()`), and `OllamaProvider` error handling redact embedded URL userinfo/query credentials, API tokens, and passwords, while CLI `_sanitize_cli_text()` and `SecretStr` mask configured API keys and sensitive settings.
 - **Static Heuristic Validation:** Built-in validators catch common security vulnerabilities (e.g. root containers, exposed internal ports, invalid Kubernetes replica counts) prior to deployment.
+
+---
+
+## Vector Store Migration, Backup & Recovery (SQLite-vec Opt-In)
+
+ChromaDB (`RAG_VECTOR_STORE=chroma`) remains the default vector backend. SQLite-vec (`RAG_VECTOR_STORE=sqlite_vec`, requiring `pip install -e ".[sqlite-vec]"`) is available as an opt-in embedded backend for memory-constrained environments (~8 MB RSS delta vs. ~263 MB for ChromaDB at 50k chunks).
+
+### Backend Selection & Performance Limitations
+- **Default (ChromaDB):** Recommended for large collections (>50,000 chunks) or latency-sensitive unfiltered HNSW search (`~7.5–13.1 ms` P50 at 10k–50k chunks, `dim=768`).
+- **Opt-In (SQLite-vec):** `sqlite-vec 0.1.9` performs exact brute-force KNN scan (no ANN index), so unfiltered P50 search scales linearly (`~64.5 ms` at 10k chunks, `~297.1 ms` at 50k chunks, `dim=768`).
+- Switching backends requires explicit configuration (`RAG_VECTOR_STORE=sqlite_vec`); migration never modifies application configuration or source ChromaDB data.
+
+### 1. Dry-Run Validation (Read-Only)
+```bash
+devops-ai rag migrate --source chroma --destination sqlite_vec \
+  --collection devops_ai_rag --source-path ./data/vector_store \
+  --destination-path ./data/sqlite_vec_store --dry-run
+```
+Validates source collection existence, embedding dimension/model metadata, and record compatibility without creating destination files or checkpoints.
+
+### 2. Batch Migration with Checkpointing
+```bash
+devops-ai rag migrate --source chroma --destination sqlite_vec \
+  --collection devops_ai_rag --source-path ./data/vector_store \
+  --destination-path ./data/sqlite_vec_store \
+  --checkpoint-dir ./data/migration_checkpoints --batch-size 500
+```
+- Source and destination directories must be different and symlink-free.
+- Existing non-empty SQLite-vec destinations are refused.
+- Checkpoints are written atomically (`temp file + fsync + os.replace`) **only after** each SQLite-vec batch transaction commits.
+
+### 3. Resume & Failure Recovery
+```bash
+devops-ai rag migrate --resume <checkpoint-id> \
+  --checkpoint-dir ./data/migration_checkpoints
+```
+- Resumes from `last_committed_offset` using idempotent `chunk_id` upserts (no duplicate chunks or re-embedding).
+- Validates checkpoint schema version, backend pair (`chroma -> sqlite_vec`), collection name, paths, dimension, embedding model, and source count.
+- To roll back, preserve the original ChromaDB directory and keep/restore `RAG_VECTOR_STORE=chroma`.
+
+### 4. Post-Migration Verification (Read-Only)
+```bash
+devops-ai rag migrate --verify --collection devops_ai_rag \
+  --source-path ./data/vector_store --destination-path ./data/sqlite_vec_store \
+  --sample-queries 3 --json
+```
+Verifies record counts, chunk/document IDs, content, hashes, metadata, embedding dimension/model, float32 vectors (`1e-5` tolerance), and sample retrieval checks in SQLite `?mode=ro` read-only mode.
+
+### 5. Online Backup & Clean Restore
+```bash
+# Create an integrity-verified online backup (WAL-safe, never overwrites existing backups)
+devops-ai rag backup --collection devops_ai_rag \
+  --source-dir ./data/sqlite_vec_store --backup-dir ./backups/sqlite_vec
+
+# Restore into a clean destination directory (never overwrites existing databases)
+devops-ai rag restore --collection devops_ai_rag \
+  --backup-file ./backups/sqlite_vec/<backup-file>.sqlite3 \
+  --destination-dir ./data/sqlite_vec_restored
+```
+Both commands verify `PRAGMA integrity_check == "ok"`, `collection_meta`, vector counts, and available disk space (`>= 110%` of source size). Avoid raw file copies of live WAL databases without `sqlite3.Connection.backup()`.
