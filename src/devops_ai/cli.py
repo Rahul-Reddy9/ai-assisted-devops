@@ -88,6 +88,7 @@ from devops_ai.rag.evaluation import (
     get_builtin_evaluation_dataset,
     load_evaluation_dataset,
 )
+from devops_ai.rag.vector_store.migration import MigrationStatus, VectorStoreMigrator
 
 app = typer.Typer(
     name="devops-ai",
@@ -1753,6 +1754,245 @@ def evaluate_rag(
                 title="[bold red]Quality Gates Failed[/bold red]",
             )
         )
+        raise typer.Exit(code=1)
+
+
+@rag_app.command("migrate")
+def migrate_rag_store(
+    source: str = typer.Option(
+        "chroma",
+        "--source",
+        help="Source vector store backend (currently 'chroma').",
+    ),
+    destination: str = typer.Option(
+        "sqlite_vec",
+        "--destination",
+        help="Destination vector store backend (currently 'sqlite_vec').",
+    ),
+    collection: Optional[str] = typer.Option(
+        None,
+        "--collection",
+        "-c",
+        help="Collection name to migrate, dry-run, or verify.",
+    ),
+    source_path: Optional[Path] = typer.Option(
+        None,
+        "--source-path",
+        help="Path to source ChromaDB persist directory (defaults to configured rag_vector_store_path).",
+    ),
+    destination_path: Optional[Path] = typer.Option(
+        None,
+        "--destination-path",
+        help="Path to destination SQLite-vec directory.",
+    ),
+    batch_size: int = typer.Option(
+        500,
+        "--batch-size",
+        help="Number of chunks per migration batch (default: 500).",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Validate migration compatibility without writing destination files or checkpoints.",
+    ),
+    resume_id: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Resume an interrupted migration from an existing checkpoint ID.",
+    ),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Independently verify migrated SQLite-vec store against ChromaDB read-only.",
+    ),
+    checkpoint_dir: Optional[Path] = typer.Option(
+        None,
+        "--checkpoint-dir",
+        help="Directory for migration checkpoint files (must be separate from source ChromaDB).",
+    ),
+    sample_queries: int = typer.Option(
+        3,
+        "--sample-queries",
+        help="Number of sample retrieval checks to run during --verify.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output migration report as JSON to stdout.",
+    ),
+) -> None:
+    """Migrate a ChromaDB vector collection to SQLite-vec with dry-run, resume, and verify modes."""
+    active_modes = sum([bool(dry_run), bool(resume_id), bool(verify)])
+    if active_modes > 1:
+        console.print(
+            Panel(
+                "[bold red]Conflicting modes: specify at most one of --dry-run, --resume, or --verify.[/bold red]",
+                title="Invalid Options",
+            )
+        )
+        raise typer.Exit(code=1)
+
+    src_backend = source.strip().lower()
+    dst_backend = destination.strip().lower()
+    if src_backend != "chroma" or dst_backend != "sqlite_vec":
+        console.print(
+            Panel(
+                f"[bold red]Unsupported migration path '{escape(_sanitize_cli_text(source))}' -> "
+                f"'{escape(_sanitize_cli_text(destination))}'. Only 'chroma' -> 'sqlite_vec' is supported.[/bold red]",
+                title="Unsupported Backend",
+            )
+        )
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    migrator = VectorStoreMigrator()
+
+    try:
+        if resume_id is not None:
+            if checkpoint_dir is None:
+                console.print(
+                    Panel(
+                        "[bold red]--checkpoint-dir is required when using --resume.[/bold red]",
+                        title="Missing Option",
+                    )
+                )
+                raise typer.Exit(code=1)
+            report = migrator.resume(
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_id=resume_id,
+                source_path=source_path,
+                destination_path=destination_path,
+            )
+            if json_output:
+                typer.echo(report.model_dump_json(indent=2))
+            else:
+                console.print(
+                    Panel(
+                        f"[bold]Checkpoint ID:[/bold] {escape(report.checkpoint_id)}\n"
+                        f"[bold]Collection:[/bold] {escape(report.collection_name)}\n"
+                        f"[bold]Status:[/bold] {escape(report.status.value)}\n"
+                        f"[bold]Migrated:[/bold] {report.migrated_count}/{report.total_source_records}\n"
+                        f"[bold]Batches:[/bold] {report.batch_count}\n"
+                        f"[bold]Duration:[/bold] {report.duration_seconds:.3f}s",
+                        title="[bold cyan]RAG Migration Resume[/bold cyan]",
+                    )
+                )
+            if report.status != MigrationStatus.COMPLETED:
+                raise typer.Exit(code=1)
+            return
+
+        if not collection or not collection.strip():
+            console.print(
+                Panel(
+                    "[bold red]--collection is required for dry-run, migrate, and verify.[/bold red]",
+                    title="Missing Option",
+                )
+            )
+            raise typer.Exit(code=1)
+        if destination_path is None:
+            console.print(
+                Panel(
+                    "[bold red]--destination-path is required for dry-run, migrate, and verify.[/bold red]",
+                    title="Missing Option",
+                )
+            )
+            raise typer.Exit(code=1)
+
+        resolved_src = (
+            source_path if source_path is not None else Path(settings.rag_vector_store_path)
+        )
+
+        if dry_run:
+            dry_rep = migrator.dry_run(
+                source_path=resolved_src,
+                destination_path=destination_path,
+                collection_name=collection,
+                batch_size=batch_size,
+            )
+            if json_output:
+                typer.echo(dry_rep.model_dump_json(indent=2))
+            else:
+                issues_text = (
+                    "\n".join(f"  - {escape(_sanitize_cli_text(i))}" for i in dry_rep.issues)
+                    if dry_rep.issues
+                    else "None"
+                )
+                console.print(
+                    Panel(
+                        f"[bold]Collection:[/bold] {escape(dry_rep.collection_name)}\n"
+                        f"[bold]Source Records:[/bold] {dry_rep.total_source_records}\n"
+                        f"[bold]Estimated Batches:[/bold] {dry_rep.estimated_batches} (batch_size={dry_rep.batch_size})\n"
+                        f"[bold]Dimension / Model:[/bold] {dry_rep.dimension} / {escape(str(dry_rep.embedding_model))}\n"
+                        f"[bold]Compatible:[/bold] {dry_rep.compatible}\n"
+                        f"[bold]Issues:[/bold] {issues_text}",
+                        title="[bold cyan]RAG Migration Dry-Run[/bold cyan]",
+                    )
+                )
+            if not dry_rep.compatible:
+                raise typer.Exit(code=1)
+            return
+
+        if verify:
+            ver_rep = migrator.verify(
+                source_path=resolved_src,
+                destination_path=destination_path,
+                collection_name=collection,
+                batch_size=batch_size,
+                sample_queries=sample_queries,
+            )
+            if json_output:
+                typer.echo(ver_rep.model_dump_json(indent=2))
+            else:
+                issues_text = (
+                    "\n".join(f"  - {escape(_sanitize_cli_text(i))}" for i in ver_rep.issues)
+                    if ver_rep.issues
+                    else "None"
+                )
+                console.print(
+                    Panel(
+                        f"[bold]Collection:[/bold] {escape(ver_rep.collection_name)}\n"
+                        f"[bold]Counts (src/dst):[/bold] {ver_rep.source_count}/{ver_rep.destination_count}\n"
+                        f"[bold]Missing / Extra IDs:[/bold] {len(ver_rep.missing_chunk_ids)} / {len(ver_rep.extra_chunk_ids)}\n"
+                        f"[bold]Mismatches (content/meta/emb):[/bold] "
+                        f"{ver_rep.content_mismatch_count}/{ver_rep.metadata_mismatch_count}/{ver_rep.embedding_mismatch_count}\n"
+                        f"[bold]Retrieval Smoke Passed:[/bold] {ver_rep.retrieval_smoke_passed} ({ver_rep.retrieval_queries_checked} queries)\n"
+                        f"[bold]Passed:[/bold] {ver_rep.passed}\n"
+                        f"[bold]Issues:[/bold] {issues_text}",
+                        title="[bold cyan]RAG Migration Verification[/bold cyan]",
+                    )
+                )
+            if not ver_rep.passed:
+                raise typer.Exit(code=1)
+            return
+
+        mig_rep = migrator.migrate(
+            source_path=resolved_src,
+            destination_path=destination_path,
+            collection_name=collection,
+            batch_size=batch_size,
+            checkpoint_dir=checkpoint_dir,
+        )
+        if json_output:
+            typer.echo(mig_rep.model_dump_json(indent=2))
+        else:
+            console.print(
+                Panel(
+                    f"[bold]Migration ID:[/bold] {escape(mig_rep.checkpoint_id)}\n"
+                    f"[bold]Collection:[/bold] {escape(mig_rep.collection_name)}\n"
+                    f"[bold]Status:[/bold] {escape(mig_rep.status.value)}\n"
+                    f"[bold]Migrated:[/bold] {mig_rep.migrated_count}/{mig_rep.total_source_records}\n"
+                    f"[bold]Batches:[/bold] {mig_rep.batch_count}\n"
+                    f"[bold]Duration:[/bold] {mig_rep.duration_seconds:.3f}s",
+                    title="[bold cyan]RAG Migration Complete[/bold cyan]",
+                )
+            )
+        if mig_rep.status != MigrationStatus.COMPLETED:
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        safe_msg = escape(_sanitize_cli_text(str(exc)))
+        console.print(Panel(f"[bold red]{safe_msg}[/bold red]", title="Migration Error"))
         raise typer.Exit(code=1)
 
 
