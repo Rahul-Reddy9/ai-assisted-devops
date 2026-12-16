@@ -324,6 +324,32 @@ class Settings(BaseSettings):
         description="Strict allowlist of metadata fields permitted in knowledge search filters",
     )
 
+    # FinOps API Request & Storage Limits (Phase 14.2)
+    finops_api_max_upload_bytes: int = Field(
+        default=2_097_152,
+        ge=1_024,
+        le=20_971_520,
+        description="Maximum billing CSV/JSON payload size in bytes permitted by the FinOps API",
+    )
+    finops_api_max_records: int = Field(
+        default=10_000,
+        ge=1,
+        le=100_000,
+        description="Maximum number of billing records permitted per FinOps dataset import",
+    )
+    finops_api_max_forecast_days: int = Field(
+        default=90,
+        ge=1,
+        le=365,
+        description="Maximum forecast horizon in days permitted by the FinOps API",
+    )
+    finops_api_max_stored_datasets: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="Maximum number of in-memory FinOps datasets retained before FIFO eviction",
+    )
+
     # RAG Evaluation and Observability Configuration (Phase 5 Commit 4)
     rag_eval_default_k: List[int] = Field(
         default=[1, 3, 5],
