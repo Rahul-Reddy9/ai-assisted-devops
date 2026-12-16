@@ -19,6 +19,8 @@ from devops_ai.api.auth import APIHTTPError
 from devops_ai.api.deps import APIContainer
 from devops_ai.api.jobs import JobNotFoundError, JobQueueFullError
 from devops_ai.api.routes import v1_router
+from devops_ai.api.routes.deployments import router as deployments_router
+from devops_ai.api.routes.finops import router as finops_router
 from devops_ai.api.schemas import ErrorDetail, ErrorResponse
 from devops_ai.api.security import sanitize_error_message, strip_host_paths
 from devops_ai.core.config import Settings, get_settings
@@ -62,6 +64,8 @@ _NO_STORE_PREFIXES = (
     "/api/v1/health/details",
     "/api/v1/incidents",
     "/api/v1/knowledge",
+    "/api/v1/finops",
+    "/api/v1/deployments",
 )
 
 
@@ -77,6 +81,10 @@ class _KnowledgeRequestGuardMiddleware:
         self.settings = settings
 
     def _max_bytes_for_path(self, path: str) -> int:
+        if path == "/api/v1/finops/billing/import":
+            return self.settings.finops_api_max_upload_bytes + 64 * 1024
+        if path.startswith("/api/v1/finops"):
+            return 256 * 1024
         if path == "/api/v1/knowledge/search":
             return max(128 * 1024, self.settings.rag_api_max_query_chars * 4 + 32 * 1024)
         if path == "/api/v1/knowledge/documents/text":
@@ -117,7 +125,9 @@ class _KnowledgeRequestGuardMiddleware:
             return
         path = str(scope.get("path") or "")
         method = str(scope.get("method") or "GET").upper()
-        if not path.startswith("/api/v1/knowledge") or method not in ("POST", "PUT", "PATCH"):
+        if not (
+            path.startswith("/api/v1/knowledge") or path.startswith("/api/v1/finops")
+        ) or method not in ("POST", "PUT", "PATCH"):
             await self.app(scope, receive, send)
             return
 
@@ -486,4 +496,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         )
 
     app.include_router(v1_router)
+    app.include_router(finops_router, prefix="/api/v1")
+    app.include_router(deployments_router, prefix="/api/v1")
     return app

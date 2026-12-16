@@ -13,6 +13,8 @@ from devops_ai.api.db import (
     SessionRepository,
     UserRepository,
 )
+from devops_ai.api.deployments_service import DeploymentsService
+from devops_ai.api.finops_service import FinOpsService
 from devops_ai.api.incident_service import IncidentService
 from devops_ai.api.jobs import JobManager
 from devops_ai.api.knowledge_service import KnowledgeService
@@ -51,6 +53,8 @@ class APIContainer:
     incident_service: IncidentService
     knowledge_docs: KnowledgeDocumentRepository
     knowledge_service: KnowledgeService
+    finops_service: FinOpsService
+    deployments_service: DeploymentsService
 
     @classmethod
     def build(cls, settings: Settings) -> "APIContainer":
@@ -118,6 +122,15 @@ class APIContainer:
         ):
             knowledge_service.recover_interrupted_ingestions()
 
+        finops_service = FinOpsService(
+            settings=settings,
+            audit_logs=audit_logs,
+        )
+        deployments_service = DeploymentsService(
+            settings=settings,
+            component_health=component_health,
+        )
+
         return cls(
             settings=settings,
             signing_key=signing_key,
@@ -138,6 +151,8 @@ class APIContainer:
             incident_service=incident_service,
             knowledge_docs=knowledge_docs,
             knowledge_service=knowledge_service,
+            finops_service=finops_service,
+            deployments_service=deployments_service,
         )
 
     def close(self) -> None:

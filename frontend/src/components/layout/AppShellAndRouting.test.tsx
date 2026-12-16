@@ -160,7 +160,13 @@ describe("AppShell and protected routing", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "FinOps" })).toBeInTheDocument();
     });
-    expect(screen.getByText(/Not implemented · Target/i)).toBeInTheDocument();
+    expect(screen.getByText(/Insufficient permissions/i)).toBeInTheDocument();
+
+    await user.click(within(primaryNav).getByRole("link", { name: "CI/CD" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "CI/CD" })).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Insufficient permissions/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("link", { name: "Settings" }));
     await waitFor(() => {

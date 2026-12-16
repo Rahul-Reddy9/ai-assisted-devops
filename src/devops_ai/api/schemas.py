@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 """Pydantic v2 API request and response schemas for the DevOps AI dashboard."""
 
+import datetime
 import math
 from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import (
@@ -13,9 +14,22 @@ from pydantic import (
     StrictInt,
     StrictStr,
     field_validator,
+    model_validator,
 )
 
 from devops_ai.api.security import KNOWLEDGE_INT64_MAX, KNOWLEDGE_INT64_MIN
+from devops_ai.finops.models import (
+    AnomalySeverity,
+    AnomalySummary,
+    CloudProvider,
+    CostForecast,
+    CostSummary,
+    ForecastMethod,
+    ForecastSummary,
+    OptimizationRisk,
+    OptimizationSummary,
+    ResourceCategory,
+)
 
 
 class ErrorDetail(BaseModel):
@@ -819,3 +833,227 @@ class KnowledgeQueryResponse(BaseModel):
     provider: Optional[str] = None
     model: Optional[str] = None
     fallback_used: bool = False
+
+
+class FinOpsDatasetInfo(BaseModel):
+    """Sanitized metadata for an in-memory FinOps billing dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    dataset_name: str
+    source: Literal["imported", "synthetic_demo"]
+    detected_schema: str
+    record_count: int
+    currency: str
+    period_start: Optional[str] = None
+    period_end: Optional[str] = None
+    created_at: str
+
+
+class FinOpsBillingImportRequest(BaseModel):
+    """Validated JSON/CSV billing payload import request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_format: Literal["csv", "json"]
+    content: StrictStr = Field(min_length=1)
+    dataset_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=120)
+
+
+class FinOpsImportResponse(BaseModel):
+    """Outcome of importing a billing dataset and computing its initial cost summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset: FinOpsDatasetInfo
+    summary: CostSummary
+
+
+class FinOpsAnalyzeRequest(BaseModel):
+    """Validated cost analysis request with optional dimensional and date-range filters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: Optional[StrictStr] = Field(default=None, min_length=3, max_length=64)
+    use_synthetic: StrictBool = False
+    provider: Optional[CloudProvider] = None
+    account_id: Optional[StrictStr] = Field(default=None, min_length=1, max_length=128)
+    service_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=128)
+    region: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    start_date: Optional[datetime.date] = None
+    end_date: Optional[datetime.date] = None
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "FinOpsAnalyzeRequest":
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must not be later than end_date.")
+        return self
+
+
+class FinOpsSummaryResponse(BaseModel):
+    """Cost analysis summary scoped to an imported or explicitly requested synthetic dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: Optional[str] = None
+    source: Literal["imported", "synthetic_demo", "empty"]
+    summary: CostSummary
+
+
+class FinOpsAnomalyRequest(BaseModel):
+    """Validated anomaly detection parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: Optional[StrictStr] = Field(default=None, min_length=3, max_length=64)
+    use_synthetic: StrictBool = False
+    z_score_threshold: float = Field(default=2.5, gt=0.0, le=20.0, allow_inf_nan=False)
+    min_observations: StrictInt = Field(default=7, ge=2, le=90)
+    min_absolute_delta: float = Field(default=10.0, ge=0.0, le=1_000_000.0, allow_inf_nan=False)
+    min_percentage_increase: float = Field(default=20.0, ge=0.0, le=10_000.0, allow_inf_nan=False)
+    severity: Optional[AnomalySeverity] = None
+    service_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=128)
+    account_id: Optional[StrictStr] = Field(default=None, min_length=1, max_length=128)
+    region: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    start_date: Optional[datetime.date] = None
+    end_date: Optional[datetime.date] = None
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "FinOpsAnomalyRequest":
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must not be later than end_date.")
+        return self
+
+
+class FinOpsAnomaliesResponse(BaseModel):
+    """Detected cost anomalies and statistical summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: Optional[str] = None
+    source: Literal["imported", "synthetic_demo", "empty"]
+    insufficient_data: bool = False
+    summary: AnomalySummary
+
+
+class FinOpsForecastResponse(BaseModel):
+    """Spend forecast points and summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: Optional[str] = None
+    source: Literal["imported", "synthetic_demo", "empty"]
+    horizon_days: int
+    method: ForecastMethod
+    insufficient_data: bool = False
+    summary: ForecastSummary
+    forecast: CostForecast
+
+
+class FinOpsRecommendationsResponse(BaseModel):
+    """Resource optimization recommendations and inventory-source indicator."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["provided", "synthetic_demo", "empty"]
+    inventory_available: bool
+    provider: Optional[CloudProvider] = None
+    category: Optional[ResourceCategory] = None
+    risk_limit: Optional[OptimizationRisk] = None
+    summary: OptimizationSummary
+
+
+class DeploymentWorkflowRunItem(BaseModel):
+    """Sanitized CI/CD workflow run metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: int
+    name: str
+    workflow_id: Optional[int] = None
+    status: str
+    conclusion: Optional[str] = None
+    branch: Optional[str] = None
+    head_sha: Optional[str] = None
+    event: Optional[str] = None
+    html_url: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class DeploymentReleaseItem(BaseModel):
+    """Sanitized release or published container tag metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag_name: str
+    name: str
+    prerelease: bool = False
+    draft: bool = False
+    published_at: Optional[str] = None
+    html_url: Optional[str] = None
+    target_commitish: Optional[str] = None
+
+
+class DeploymentRuntimeMetadata(BaseModel):
+    """Local application runtime and build metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: str
+    version: str
+    app_env: str
+    vector_store: str
+    github_repository: Optional[str] = None
+    github_token_configured: bool = False
+    git_sha: Optional[str] = None
+    image_digest: Optional[str] = None
+    collected_at: str
+
+
+class DeploymentsOverviewResponse(BaseModel):
+    """Aggregate CI/CD release posture and runtime summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["github_api", "local_metadata", "unavailable"]
+    unavailable_reason: Optional[str] = None
+    runtime: DeploymentRuntimeMetadata
+    recent_workflows: List[DeploymentWorkflowRunItem] = Field(default_factory=list)
+    latest_release: Optional[DeploymentReleaseItem] = None
+
+
+class DeploymentsWorkflowsResponse(BaseModel):
+    """Bounded CI/CD workflow run listing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["github_api", "unavailable"]
+    unavailable_reason: Optional[str] = None
+    repository: Optional[str] = None
+    total: int
+    items: List[DeploymentWorkflowRunItem] = Field(default_factory=list)
+
+
+class DeploymentsReleasesResponse(BaseModel):
+    """Bounded release listing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["github_api", "unavailable"]
+    unavailable_reason: Optional[str] = None
+    repository: Optional[str] = None
+    total: int
+    items: List[DeploymentReleaseItem] = Field(default_factory=list)
+
+
+class DeploymentsHealthResponse(BaseModel):
+    """Runtime readiness posture combining component health and runtime metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_status: str
+    collected_at: str
+    runtime: DeploymentRuntimeMetadata
+    components: List[Dict[str, Any]] = Field(default_factory=list)
