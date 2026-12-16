@@ -752,3 +752,70 @@ class KnowledgeStatsResponse(BaseModel):
     embedding_provider: str
     embedding_model: str
     embedding_dimension: int
+
+
+class KnowledgeQueryRequest(BaseModel):
+    """Validated grounded Q&A query against indexed collection documents."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: StrictStr = Field(min_length=1, max_length=10_000)
+    collection: StrictStr = Field(default="devops_ai_rag", min_length=3, max_length=63)
+    top_k: Optional[StrictInt] = Field(default=None, ge=1, le=50)
+    score_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    filter_metadata: Optional[
+        Dict[StrictStr, Union[StrictStr, StrictBool, StrictInt, StrictFloat]]
+    ] = None
+    document_ids: Optional[List[StrictStr]] = Field(default=None, max_length=100)
+    max_context_chars: Optional[StrictInt] = Field(default=None, ge=500, le=32_000)
+    provider_name: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    model: Optional[StrictStr] = Field(default=None, min_length=1, max_length=128)
+    allow_fallback: Optional[StrictBool] = None
+
+    @field_validator("score_threshold", mode="before")
+    @classmethod
+    def check_score_threshold_strict_num(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, (bool, str)):
+            raise ValueError("score_threshold must be a finite number between 0.0 and 1.0.")
+        return v
+
+    @field_validator("filter_metadata")
+    @classmethod
+    def check_filter_finite_scalars(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return _validate_finite_scalar_dict(v, label="filter_metadata")
+
+
+class KnowledgeQueryCitation(BaseModel):
+    """Verified citation referencing an active retrieved knowledge chunk."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    chunk_id: str
+    source_name: str
+    similarity_score: float
+    chunk_index: int
+    total_chunks: int
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeQueryResponse(BaseModel):
+    """Grounded Q&A response with verified citations and explicit abstention support."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str
+    top_k: int
+    score_threshold: float
+    answer: str
+    abstained: bool
+    abstention_reason: Optional[str] = None
+    citations: List[KnowledgeQueryCitation] = Field(default_factory=list)
+    rejected_citations: List[str] = Field(default_factory=list)
+    retrieved_chunks: int
+    included_chunks: int
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    fallback_used: bool = False
