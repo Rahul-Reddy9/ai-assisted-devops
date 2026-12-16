@@ -86,7 +86,9 @@ class RAGRetriever:
             raise
         except Exception as e:
             sanitized = scrub_secrets(str(e))
-            logger.error(f"Unexpected retrieval failure for query '{clean_query}': {sanitized}")
+            logger.error(
+                f"Unexpected retrieval failure (query_len={len(clean_query)}): {sanitized}"
+            )
             raise RetrievalError(f"Failed to execute semantic retrieval: {sanitized}") from e
 
         # 3. Optional content deduplication (collapse duplicate chunks)
