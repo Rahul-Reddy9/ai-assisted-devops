@@ -557,3 +557,299 @@ export interface KnowledgeStatsResponse {
   embedding_model: string;
   embedding_dimension: number;
 }
+
+export type CloudProvider = "aws" | "azure" | "gcp" | "kubernetes" | "custom";
+export type AnomalySeverity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+export type ForecastMethod =
+  | "linear_regression"
+  | "weighted_moving_average"
+  | "exponential_smoothing"
+  | "historical_average";
+export type OptimizationAction =
+  | "TERMINATE"
+  | "DOWNSIZE"
+  | "STORAGE_TIER"
+  | "RESERVED_INSTANCE"
+  | "CLEANUP_ORPHAN";
+export type OptimizationRisk = "LOW" | "MEDIUM" | "HIGH";
+export type ResourceCategory =
+  | "compute"
+  | "storage"
+  | "database"
+  | "network"
+  | "serverless"
+  | "other";
+export type FinOpsDataSource = "imported" | "synthetic_demo" | "empty";
+
+export interface FinOpsDatasetInfo {
+  dataset_id: string;
+  dataset_name: string;
+  source: "imported" | "synthetic_demo";
+  detected_schema: string;
+  record_count: number;
+  currency: string;
+  period_start: string | null;
+  period_end: string | null;
+  created_at: string;
+}
+
+export interface FinOpsBillingImportRequest {
+  file_format: "csv" | "json";
+  content: string;
+  dataset_name?: string;
+}
+
+export interface CostSummary {
+  total_cost: number;
+  gross_cost: number;
+  credit_cost: number;
+  currency: string;
+  period_start: string | null;
+  period_end: string | null;
+  total_records: number;
+  service_costs: Record<string, number>;
+  account_costs: Record<string, number>;
+  region_costs: Record<string, number>;
+  daily_costs: Record<string, number>;
+  monthly_costs: Record<string, number>;
+  top_resources: Record<string, unknown>[];
+}
+
+export interface FinOpsImportResponse {
+  dataset: FinOpsDatasetInfo;
+  summary: CostSummary;
+}
+
+export interface FinOpsAnalyzeRequest {
+  dataset_id?: string;
+  use_synthetic?: boolean;
+  provider?: CloudProvider;
+  account_id?: string;
+  service_name?: string;
+  region?: string;
+  start_date?: string;
+  end_date?: string;
+}
+
+export interface FinOpsSummaryResponse {
+  dataset_id: string | null;
+  source: FinOpsDataSource;
+  summary: CostSummary;
+}
+
+export interface CostAnomaly {
+  anomaly_id: string;
+  detected_date: string;
+  provider: CloudProvider | null;
+  account_id: string | null;
+  service_name: string | null;
+  region: string | null;
+  resource_id: string | null;
+  actual_cost: number;
+  expected_cost: number;
+  cost_delta: number;
+  percentage_increase: number;
+  z_score: number;
+  severity: AnomalySeverity;
+  confidence_score: number;
+  detection_method: string;
+  historical_observation_count: number;
+  currency: string;
+  driver_resources: string[];
+  explanation: string;
+  evidence: string[];
+}
+
+export interface AnomalySummary {
+  total_anomalies: number;
+  total_excess_spend: number;
+  currency: string;
+  anomalies_by_severity: Record<string, number>;
+  anomalies_by_service: Record<string, number>;
+  period_start: string | null;
+  period_end: string | null;
+  anomalies: CostAnomaly[];
+}
+
+export interface FinOpsAnomalyRequest {
+  dataset_id?: string;
+  use_synthetic?: boolean;
+  z_score_threshold?: number;
+  min_observations?: number;
+  min_absolute_delta?: number;
+  min_percentage_increase?: number;
+  severity?: AnomalySeverity;
+  service_name?: string;
+  account_id?: string;
+  region?: string;
+  start_date?: string;
+  end_date?: string;
+}
+
+export interface FinOpsAnomaliesResponse {
+  dataset_id: string | null;
+  source: FinOpsDataSource;
+  insufficient_data: boolean;
+  summary: AnomalySummary;
+}
+
+export interface ForecastPoint {
+  date: string;
+  projected_cost: number;
+  lower_bound: number;
+  upper_bound: number;
+  p10: number | null;
+  p50: number | null;
+  p90: number | null;
+}
+
+export interface CostForecast {
+  forecast_id: string;
+  generated_at: string;
+  target_dimension: string;
+  days_projected: number;
+  method: string;
+  total_projected_spend: number;
+  total_p10_spend: number;
+  total_p90_spend: number;
+  currency: string;
+  confidence_level: number;
+  historical_data_points: number;
+  trend: string;
+  points: ForecastPoint[];
+  evaluation_metrics: Record<string, number>;
+  supporting_evidence: string[];
+  insufficient_data: boolean;
+  message: string | null;
+}
+
+export interface ForecastSummary {
+  forecast_id: string;
+  currency: string;
+  horizon_days: number;
+  forecast_start_date: string;
+  forecast_end_date: string;
+  total_projected_cost: number;
+  total_p10_cost: number;
+  total_p90_cost: number;
+  daily_average_cost: number;
+  trend: string;
+  method: string;
+  confidence_level: number;
+  historical_days_analyzed: number;
+  forecast: CostForecast;
+}
+
+export interface FinOpsForecastResponse {
+  dataset_id: string | null;
+  source: FinOpsDataSource;
+  horizon_days: number;
+  method: ForecastMethod;
+  insufficient_data: boolean;
+  summary: ForecastSummary;
+  forecast: CostForecast;
+}
+
+export interface OptimizationRecommendation {
+  recommendation_id: string;
+  resource_id: string;
+  service_name: string;
+  action: OptimizationAction;
+  risk: OptimizationRisk;
+  current_cost_monthly: number;
+  projected_cost_monthly: number;
+  estimated_monthly_savings: number;
+  confidence_score: number;
+  evidence: string[];
+  recommended_specs: string | null;
+  currency: string;
+  is_guaranteed: boolean;
+}
+
+export interface OptimizationSummary {
+  total_monthly_savings: number;
+  total_annual_savings: number;
+  guaranteed_monthly_savings: number;
+  estimated_monthly_savings: number;
+  currency: string;
+  recommendations_count: number;
+  recommendations_by_action: Record<string, number>;
+  recommendations_by_risk: Record<string, number>;
+  recommendations: OptimizationRecommendation[];
+}
+
+export interface FinOpsRecommendationsResponse {
+  source: "provided" | "synthetic_demo" | "empty";
+  inventory_available: boolean;
+  provider: CloudProvider | null;
+  category: ResourceCategory | null;
+  risk_limit: OptimizationRisk | null;
+  summary: OptimizationSummary;
+}
+
+export interface DeploymentWorkflowRunItem {
+  run_id: number;
+  name: string;
+  workflow_id: number | null;
+  status: string;
+  conclusion: string | null;
+  branch: string | null;
+  head_sha: string | null;
+  event: string | null;
+  html_url: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DeploymentReleaseItem {
+  tag_name: string;
+  name: string;
+  prerelease: boolean;
+  draft: boolean;
+  published_at: string | null;
+  html_url: string | null;
+  target_commitish: string | null;
+}
+
+export interface DeploymentRuntimeMetadata {
+  service: string;
+  version: string;
+  app_env: string;
+  vector_store: string;
+  github_repository: string | null;
+  github_token_configured: boolean;
+  git_sha: string | null;
+  image_digest: string | null;
+  collected_at: string;
+}
+
+export interface DeploymentsOverviewResponse {
+  source: "github_api" | "local_metadata" | "unavailable";
+  unavailable_reason: string | null;
+  runtime: DeploymentRuntimeMetadata;
+  recent_workflows: DeploymentWorkflowRunItem[];
+  latest_release: DeploymentReleaseItem | null;
+}
+
+export interface DeploymentsWorkflowsResponse {
+  source: "github_api" | "unavailable";
+  unavailable_reason: string | null;
+  repository: string | null;
+  total: number;
+  items: DeploymentWorkflowRunItem[];
+}
+
+export interface DeploymentsReleasesResponse {
+  source: "github_api" | "unavailable";
+  unavailable_reason: string | null;
+  repository: string | null;
+  total: number;
+  items: DeploymentReleaseItem[];
+}
+
+export interface DeploymentsHealthResponse {
+  overall_status: string;
+  collected_at: string;
+  runtime: DeploymentRuntimeMetadata;
+  components: Record<string, unknown>[];
+}
