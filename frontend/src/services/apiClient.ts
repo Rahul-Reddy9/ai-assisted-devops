@@ -55,8 +55,10 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   const headers = new Headers(options.headers);
   headers.set("Accept", "application/json");
 
-  let requestBody: string | undefined;
-  if (options.body !== undefined) {
+  let requestBody: BodyInit | undefined;
+  if (typeof FormData !== "undefined" && options.body instanceof FormData) {
+    requestBody = options.body;
+  } else if (options.body !== undefined) {
     headers.set("Content-Type", "application/json");
     requestBody = JSON.stringify(options.body);
   }

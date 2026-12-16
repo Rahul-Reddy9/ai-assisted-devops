@@ -43,6 +43,22 @@ export const NAV_ROUTES: NavRouteItem[] = [
     ],
   },
   {
+    path: "/knowledge",
+    label: "Knowledge",
+    shortDescription:
+      "Knowledge base ingestion, semantic search, grounded Q&A, and verified source citations.",
+    icon: "knowledge",
+    stageLabel: "Phase 13.4",
+    plannedEndpoints: [
+      "GET /api/v1/knowledge/documents",
+      "POST /api/v1/knowledge/documents/upload",
+      "POST /api/v1/knowledge/documents/text",
+      "POST /api/v1/knowledge/search",
+      "POST /api/v1/knowledge/query",
+      "DELETE /api/v1/knowledge/documents/{id}",
+    ],
+  },
+  {
     path: "/finops",
     label: "FinOps",
     shortDescription: "Cloud spend anomaly detection, idle resource advisories, and usage forecasts.",

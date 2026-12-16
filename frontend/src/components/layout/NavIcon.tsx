@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   Coins,
   GitBranch,
   LayoutDashboard,
@@ -17,6 +18,8 @@ export function NavIcon({ name, className }: { name: NavIconKey; className?: str
       return <Activity className={className} aria-hidden="true" />;
     case "incidents":
       return <AlertTriangle className={className} aria-hidden="true" />;
+    case "knowledge":
+      return <BookOpen className={className} aria-hidden="true" />;
     case "finops":
       return <Coins className={className} aria-hidden="true" />;
     case "cicd":
