@@ -2,6 +2,7 @@ export type NavIconKey =
   | "overview"
   | "observability"
   | "incidents"
+  | "knowledge"
   | "finops"
   | "cicd"
   | "integrations"

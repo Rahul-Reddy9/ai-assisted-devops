@@ -7,6 +7,7 @@ import { FinOpsPage } from "../pages/FinOpsPage";
 import { IncidentDetailPage } from "../pages/IncidentDetailPage";
 import { IncidentsPage } from "../pages/IncidentsPage";
 import { IntegrationsPage } from "../pages/IntegrationsPage";
+import { KnowledgePage } from "../pages/KnowledgePage";
 import { LoginPage } from "../pages/LoginPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { ObservabilityPage } from "../pages/ObservabilityPage";
@@ -25,6 +26,7 @@ export function AppRoutes() {
             <Route path="/observability" element={<ObservabilityPage />} />
             <Route path="/incidents" element={<IncidentsPage />} />
             <Route path="/incidents/:incidentId" element={<IncidentDetailPage />} />
+            <Route path="/knowledge" element={<KnowledgePage />} />
             <Route path="/finops" element={<FinOpsPage />} />
             <Route path="/ci-cd" element={<CiCdPage />} />
             <Route path="/integrations" element={<IntegrationsPage />} />

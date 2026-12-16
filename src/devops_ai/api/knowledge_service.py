@@ -58,9 +58,11 @@ from devops_ai.rag.models import (
     DocumentChunk,
     DocumentFormat,
     DocumentMetadata,
+    RetrievalResult,
     SourceDocument,
 )
 from devops_ai.rag.preprocessor import DocumentPreprocessor
+from devops_ai.rag.qa import RAGQuestionAnswerer
 from devops_ai.rag.retriever import RAGRetriever
 from devops_ai.rag.vector_store import BaseVectorStore, ChromaVectorStore
 
@@ -1574,6 +1576,73 @@ class KnowledgeService:
             "score_threshold": float(effective_threshold),
             "total_hits": len(sanitized_hits),
             "hits": sanitized_hits,
+        }
+
+    def answer_question(
+        self,
+        *,
+        question: str,
+        collection: Optional[str] = None,
+        top_k: Optional[int] = None,
+        score_threshold: Optional[float] = None,
+        filter_metadata: Optional[Dict[str, Any]] = None,
+        document_ids: Optional[List[str]] = None,
+        max_context_chars: int = 12_000,
+        provider_name: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: Optional[float] = None,
+        allow_fallback: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Retrieve READY knowledge chunks and generate a grounded, cited LLM answer."""
+        search_res = self.search(
+            query=question,
+            collection=collection if collection is not None else DEFAULT_KNOWLEDGE_COLLECTION,
+            top_k=top_k,
+            score_threshold=score_threshold,
+            filter_metadata=filter_metadata,
+            document_ids=document_ids,
+        )
+        retrieval_results = [
+            RetrievalResult(
+                chunk_id=h["chunk_id"],
+                document_id=h["document_id"],
+                source_filename=h["safe_filename"],
+                source_path=f"knowledge://{h['collection']}/{h['document_id']}",
+                chunk_index=h["chunk_index"],
+                total_chunks=h["total_chunks"],
+                content=h["content"],
+                similarity_score=h["similarity_score"],
+                metadata={
+                    **(h.get("metadata") or {}),
+                    "safe_filename": h["safe_filename"],
+                    "display_name": h["display_name"],
+                },
+            )
+            for h in search_res["hits"]
+        ]
+        qa = RAGQuestionAnswerer(max_context_chars=max_context_chars)
+        qa_res = qa.answer_from_results(
+            question,
+            retrieval_results,
+            provider_name=provider_name,
+            model=model,
+            timeout=timeout,
+            allow_fallback=allow_fallback,
+        )
+        return {
+            "collection": search_res["collection"],
+            "top_k": search_res["top_k"],
+            "score_threshold": search_res["score_threshold"],
+            "answer": qa_res.answer,
+            "abstained": qa_res.abstained,
+            "abstention_reason": qa_res.abstention_reason,
+            "citations": [c.model_dump(mode="json") for c in qa_res.citations],
+            "rejected_citations": qa_res.rejected_citations,
+            "retrieved_chunks": qa_res.retrieved_chunks,
+            "included_chunks": qa_res.included_chunks,
+            "provider": qa_res.provider,
+            "model": qa_res.model,
+            "fallback_used": qa_res.fallback_used,
         }
 
     def get_document(self, document_id: str, *, include_deleted: bool = False) -> Dict[str, Any]:

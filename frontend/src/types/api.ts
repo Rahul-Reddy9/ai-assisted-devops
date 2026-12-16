@@ -382,3 +382,178 @@ export interface ResolveIncidentRequest {
   resolution_summary?: string | null;
   expected_version?: number | null;
 }
+
+export type KnowledgeSourceType = "upload" | "text";
+export type KnowledgeFileFormat = "markdown" | "text" | "pdf" | "json" | "yaml";
+export type KnowledgeDocumentStatus =
+  | "PENDING"
+  | "PROCESSING"
+  | "READY"
+  | "FAILED"
+  | "DELETED";
+export type KnowledgeDuplicatePolicy = "skip" | "conflict";
+
+export interface KnowledgeDocumentItem {
+  document_id: string;
+  collection: string;
+  safe_filename: string;
+  display_name: string;
+  source_type: KnowledgeSourceType;
+  file_format: KnowledgeFileFormat;
+  content_hash: string;
+  file_size_bytes: number;
+  character_count: number;
+  chunk_count: number;
+  status: KnowledgeDocumentStatus;
+  version: number;
+  metadata: Record<string, unknown>;
+  error_summary: string | null;
+  job_id: string | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+  indexed_at: string | null;
+}
+
+export interface KnowledgeDocumentListResponse {
+  items: KnowledgeDocumentItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface KnowledgeTextIngestRequest {
+  filename: string;
+  content: string;
+  file_format?: "markdown" | "text" | "json" | "yaml";
+  collection?: string;
+  display_name?: string;
+  metadata?: Record<string, string | number | boolean>;
+  on_duplicate?: KnowledgeDuplicatePolicy;
+  run_async?: boolean;
+}
+
+export interface KnowledgeUploadIngestInput {
+  file: File;
+  collection?: string;
+  display_name?: string;
+  metadata?: Record<string, string | number | boolean>;
+  on_duplicate?: KnowledgeDuplicatePolicy;
+  run_async?: boolean;
+}
+
+export interface KnowledgeIngestionResponse {
+  duplicate: boolean;
+  status: "QUEUED" | "READY" | "SKIPPED";
+  job_id: string | null;
+  document: KnowledgeDocumentItem;
+}
+
+export interface KnowledgeDeleteResponse {
+  document_id: string;
+  collection: string;
+  deleted_chunks: number;
+  already_deleted: boolean;
+  hard_deleted: boolean;
+  status: "DELETED";
+}
+
+export interface KnowledgeSearchRequest {
+  query: string;
+  collection?: string;
+  top_k?: number;
+  score_threshold?: number;
+  filter_metadata?: Record<string, string | number | boolean>;
+  document_ids?: string[];
+}
+
+export interface KnowledgeSearchHit {
+  chunk_id: string;
+  document_id: string;
+  collection: string;
+  safe_filename: string;
+  display_name: string;
+  chunk_index: number;
+  total_chunks: number;
+  similarity_score: number;
+  content: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface KnowledgeSearchResponse {
+  collection: string;
+  top_k: number;
+  score_threshold: number;
+  total_hits: number;
+  hits: KnowledgeSearchHit[];
+}
+
+export interface KnowledgeQueryRequest {
+  question: string;
+  collection?: string;
+  top_k?: number;
+  score_threshold?: number;
+  filter_metadata?: Record<string, string | number | boolean>;
+  document_ids?: string[];
+  max_context_chars?: number;
+  provider_name?: string;
+  model?: string;
+  allow_fallback?: boolean;
+}
+
+export interface KnowledgeQueryCitation {
+  document_id: string;
+  chunk_id: string;
+  source_name: string;
+  similarity_score: number;
+  chunk_index: number;
+  total_chunks: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface KnowledgeQueryResponse {
+  collection: string;
+  top_k: number;
+  score_threshold: number;
+  answer: string;
+  abstained: boolean;
+  abstention_reason: string | null;
+  citations: KnowledgeQueryCitation[];
+  rejected_citations: string[];
+  retrieved_chunks: number;
+  included_chunks: number;
+  provider: string | null;
+  model: string | null;
+  fallback_used: boolean;
+}
+
+export interface KnowledgeCollectionSummaryItem {
+  collection: string;
+  active_documents: number;
+  ready_documents: number;
+  pending_documents: number;
+  processing_documents: number;
+  failed_documents: number;
+  total_chunks: number;
+  vector_store_chunks: number;
+  total_bytes: number;
+}
+
+export interface KnowledgeCollectionsResponse {
+  items: KnowledgeCollectionSummaryItem[];
+  total: number;
+}
+
+export interface KnowledgeStatsResponse {
+  collection: string | null;
+  active_documents: number;
+  total_chunks: number;
+  vector_store_chunks: number;
+  total_bytes: number;
+  collection_count: number;
+  by_status: Record<string, number>;
+  embedding_provider: string;
+  embedding_model: string;
+  embedding_dimension: number;
+}

@@ -40,8 +40,10 @@ from devops_ai.rag.models import (
     RetrievalResult,
     SourceDocument,
 )
+from devops_ai.rag.context import AssembledContext, ContextCitation, assemble_rag_context
 from devops_ai.rag.pipeline import DocumentIngestionPipeline
 from devops_ai.rag.preprocessor import DocumentPreprocessor
+from devops_ai.rag.qa import RAGQueryResult, RAGQuestionAnswerer, validate_citations
 from devops_ai.rag.retriever import RAGRetriever
 from devops_ai.rag.vector_store import (
     BaseVectorStore,
@@ -50,10 +52,12 @@ from devops_ai.rag.vector_store import (
 )
 
 __all__ = [
+    "AssembledContext",
     "BaseEmbeddingProvider",
     "BaseExtractor",
     "BaseVectorStore",
     "ChromaVectorStore",
+    "ContextCitation",
     "DocumentChunk",
     "DocumentFormat",
     "DocumentIngestionPipeline",
@@ -74,6 +78,8 @@ __all__ = [
     "PDFExtractor",
     "PlainTextExtractor",
     "RAGEvaluator",
+    "RAGQueryResult",
+    "RAGQuestionAnswerer",
     "RAGRetriever",
     "RetrievalError",
     "RetrievalResult",
@@ -81,7 +87,9 @@ __all__ = [
     "SourceDocument",
     "VectorStoreError",
     "YAMLExtractor",
+    "assemble_rag_context",
     "get_embedding_provider",
     "get_extractor",
+    "validate_citations",
     "get_vector_store",
 ]

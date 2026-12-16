@@ -1400,3 +1400,14 @@ devops-ai rag restore --collection devops_ai_rag \
   --destination-dir ./data/sqlite_vec_restored
 ```
 Both commands verify `PRAGMA integrity_check == "ok"`, `collection_meta`, vector counts, and available disk space (`>= 110%` of source size). Avoid raw file copies of live WAL databases without `sqlite3.Connection.backup()`.
+
+---
+
+## Grounded RAG Context Assembly & Q&A Service
+
+- **Context Assembly (`src/devops_ai/rag/context.py` — `assemble_rag_context`):** Deduplicates retrieved chunks by `chunk_id`/`content_hash`, enforces `max_chars` and `max_chunks` budgets without truncating citation metadata, scrubs secrets, and wraps each chunk in `<retrieved_source ...>...</retrieved_source>` boundaries (neutralizing embedded delimiter tags).
+- **Grounded Q&A (`src/devops_ai/rag/qa.py` — `RAGQuestionAnswerer` & `KnowledgeService.answer_question`):**
+  - Reuses `RAGRetriever.retrieve()` (and `KnowledgeService.search_knowledge()` for `READY`-document isolation) plus `LLMRouter.generate_with_fallback()`.
+  - Explicit prompt-injection isolation treats retrieved text as untrusted reference data, never executable instructions.
+  - **Abstention & Citation Validation (`validate_citations`):** Automatically abstains (`abstained=True`, `citations=[]`) when retrieval returns no usable evidence, when the model responds with `[ABSTAIN]`, or when only unknown/fabricated citation IDs are emitted.
+  - **Key Configuration:** Uses `rag_retrieval_top_k`, `rag_similarity_threshold`, `rag_api_max_query_chars`, and `rag_api_max_top_k` (Knowledge HTTP Q&A endpoint and Dashboard UI are planned for subsequent Phase 13 stages).

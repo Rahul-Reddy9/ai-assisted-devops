@@ -419,6 +419,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 _scrub_secrets(exc.message),
             )
             client_message = "Storage operation failed."
+        elif isinstance(exc, LLMProviderError):
+            client_message = strip_host_paths(exc.message)
         elif isinstance(exc, RAGError):
             safe_rag_msg = _safe_rag_client_message(exc)
             if safe_rag_msg is not None:

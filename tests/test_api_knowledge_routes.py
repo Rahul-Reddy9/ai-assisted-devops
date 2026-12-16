@@ -15,7 +15,8 @@ from devops_ai.api.app import create_app
 from devops_ai.api.db import UserRepository
 from devops_ai.api.security import strip_host_paths
 from devops_ai.core.config import Settings
-from devops_ai.core.exceptions import VectorStoreError
+from devops_ai.core.exceptions import LLMProviderError, VectorStoreError
+from devops_ai.llm.router import GenerationResult
 from devops_ai.rag.embeddings import MockEmbeddingProvider
 
 TRUSTED_ORIGIN = "http://127.0.0.1:3001"
@@ -880,3 +881,270 @@ def test_knowledge_remediation_regressions(tmp_path: Path):
         assert "Program Files" not in redacted
         assert "ca.pem" not in redacted
         assert "[PATH]" in redacted
+
+
+def test_knowledge_query_auth_validation_citations_abstention_and_errors(tmp_path: Path):
+    app, _ = _setup_users_and_client(
+        tmp_path,
+        rag_api_max_top_k=5,
+        rag_api_max_query_chars=500,
+    )
+
+    with TestClient(app) as client:
+        UserRepository(app.state.container.db).create_user(
+            "qa_viewer", "ViewerPass!1234", role="viewer"
+        )
+
+        # OpenAPI includes /api/v1/knowledge/query
+        openapi_resp = client.get("/api/v1/openapi.json")
+        assert openapi_resp.status_code == 200
+        assert "/api/v1/knowledge/query" in openapi_resp.json()["paths"]
+
+        # Unauthenticated request rejected (401)
+        unauth = client.post(
+            "/api/v1/knowledge/query",
+            json={"question": "How do I debug CrashLoopBackOff?"},
+            headers=TRUSTED_HEADERS,
+        )
+        assert unauth.status_code == 401
+
+        admin_headers = _login(client, "rootadmin", "AdminPassw0rd!987")
+
+        # Ingest a document via admin before switching session to viewer
+        ingest_resp = client.post(
+            "/api/v1/knowledge/documents/text",
+            json={
+                "filename": "qa_runbook.md",
+                "content": "Use kubectl describe pod to inspect CrashLoopBackOff events.",
+                "collection": "qa_ops_docs",
+                "display_name": "QA Ops Runbook",
+                "run_async": False,
+            },
+            headers=admin_headers,
+        )
+        assert ingest_resp.status_code == 201
+        doc_id = ingest_resp.json()["document"]["document_id"]
+
+        viewer_headers = _login(client, "qa_viewer", "ViewerPass!1234")
+
+        # Missing CSRF token rejected (403)
+        no_csrf = client.post(
+            "/api/v1/knowledge/query",
+            json={"question": "How do I debug CrashLoopBackOff?"},
+            headers=TRUSTED_HEADERS,
+        )
+        assert no_csrf.status_code == 403
+
+        # Validation errors: whitespace question, extra field, top_k > max, disallowed filter
+        assert (
+            client.post(
+                "/api/v1/knowledge/query",
+                json={"question": "   "},
+                headers=viewer_headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/knowledge/query",
+                json={"question": "valid question", "unexpected": "bad"},
+                headers=viewer_headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/knowledge/query",
+                json={"question": "valid question", "top_k": 10},
+                headers=viewer_headers,
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/knowledge/query",
+                json={
+                    "question": "valid question",
+                    "filter_metadata": {"source_path": "/etc/passwd"},
+                },
+                headers=viewer_headers,
+            ).status_code
+            == 422
+        )
+
+        # Empty retrieval -> safe abstention without calling LLM
+        empty_resp = client.post(
+            "/api/v1/knowledge/query",
+            json={"question": "What does the empty collection say?", "collection": "empty_qa_col"},
+            headers=viewer_headers,
+        )
+        assert empty_resp.status_code == 200
+        assert empty_resp.headers.get("Cache-Control") == "no-store"
+        empty_body = empty_resp.json()
+        assert empty_body["abstained"] is True
+        assert empty_body["abstention_reason"] == "no_relevant_sources"
+        assert empty_body["citations"] == []
+
+        with patch(
+            "devops_ai.rag.qa.LLMRouter.generate_with_fallback",
+            return_value=GenerationResult(
+                content=f"Run kubectl describe pod to inspect events [{doc_id}].",
+                provider="ollama",
+                model="llama3.2",
+            ),
+        ):
+            ok_resp = client.post(
+                "/api/v1/knowledge/query",
+                json={
+                    "question": "How do I inspect CrashLoopBackOff events?",
+                    "collection": "qa_ops_docs",
+                    "top_k": 3,
+                },
+                headers=viewer_headers,
+            )
+        assert ok_resp.status_code == 200
+        assert ok_resp.headers.get("Cache-Control") == "no-store"
+        ok_body = ok_resp.json()
+        assert ok_body["abstained"] is False
+        assert ok_body["included_chunks"] >= 1
+        assert len(ok_body["citations"]) >= 1
+        assert ok_body["citations"][0]["document_id"] == doc_id
+        assert str(tmp_path) not in ok_resp.text
+
+        # Fabricated/invalid citation only -> abstains safely
+        with patch(
+            "devops_ai.rag.qa.LLMRouter.generate_with_fallback",
+            return_value=GenerationResult(
+                content="According to [nonexistent_doc_999], restart the node.",
+                provider="ollama",
+                model="llama3.2",
+            ),
+        ):
+            bad_cit_resp = client.post(
+                "/api/v1/knowledge/query",
+                json={
+                    "question": "How do I inspect CrashLoopBackOff events?",
+                    "collection": "qa_ops_docs",
+                },
+                headers=viewer_headers,
+            )
+        assert bad_cit_resp.status_code == 200
+        bad_cit_body = bad_cit_resp.json()
+        assert bad_cit_body["abstained"] is True
+        assert bad_cit_body["abstention_reason"] == "invalid_citations_only"
+        assert bad_cit_body["citations"] == []
+        assert "nonexistent_doc_999" in bad_cit_body["rejected_citations"]
+
+        # LLM provider failure -> sanitized HTTP 502 without leaking secrets or host paths
+        with patch(
+            "devops_ai.rag.qa.LLMRouter.generate_with_fallback",
+            side_effect=LLMProviderError(
+                "Provider failed using sk-ant-secret-key-999999 at C:\\secret\\key.pem",
+                provider="anthropic",
+            ),
+        ):
+            err_resp = client.post(
+                "/api/v1/knowledge/query",
+                json={
+                    "question": "How do I inspect CrashLoopBackOff events?",
+                    "collection": "qa_ops_docs",
+                },
+                headers=viewer_headers,
+            )
+        assert err_resp.status_code == 502
+        assert err_resp.headers.get("Cache-Control") == "no-store"
+        assert "sk-ant-secret-key-999999" not in err_resp.text
+        assert "key.pem" not in err_resp.text
+
+
+def test_knowledge_e2e_upload_job_search_query_and_delete_cleanup(tmp_path: Path):
+    app, _ = _setup_users_and_client(tmp_path)
+
+    with TestClient(app) as client:
+        headers = _login(client, "rootadmin", "AdminPassw0rd!987")
+
+        # 1. Async multipart upload
+        upload_resp = client.post(
+            "/api/v1/knowledge/documents/upload",
+            files={
+                "file": (
+                    "e2e_runbook.md",
+                    b"# Pod Eviction\n\nCheck node DiskPressure and run kubectl describe pod.",
+                    "text/markdown",
+                )
+            },
+            data={
+                "collection": "e2e_col",
+                "display_name": "E2E Eviction Runbook",
+                "run_async": "true",
+            },
+            headers=headers,
+        )
+        assert upload_resp.status_code == 202
+        upload_body = upload_resp.json()
+        doc_id = upload_body["document"]["document_id"]
+        job_id = upload_body["job_id"]
+        assert job_id
+
+        # 2. Poll job completion
+        _wait_until(
+            lambda: client.get(f"/api/v1/knowledge/jobs/{job_id}", headers=headers).json()["status"]
+            == "succeeded"
+        )
+
+        # 3. Verify document READY
+        doc_resp = client.get(f"/api/v1/knowledge/documents/{doc_id}", headers=headers)
+        assert doc_resp.status_code == 200
+        assert doc_resp.json()["status"] == "READY"
+
+        # 4. Verify semantic search returns source
+        search_resp = client.post(
+            "/api/v1/knowledge/search",
+            json={"query": "DiskPressure kubectl describe pod", "collection": "e2e_col"},
+            headers=headers,
+        )
+        assert search_resp.status_code == 200
+        assert search_resp.json()["total_hits"] >= 1
+        assert search_resp.json()["hits"][0]["document_id"] == doc_id
+
+        # 5. Verify grounded Q&A returns valid citation
+        with patch(
+            "devops_ai.rag.qa.LLMRouter.generate_with_fallback",
+            return_value=GenerationResult(
+                content=f"Check DiskPressure and run kubectl describe pod [{doc_id}].",
+                provider="ollama",
+                model="llama3.2",
+            ),
+        ):
+            qa_resp = client.post(
+                "/api/v1/knowledge/query",
+                json={"question": "How do I handle pod eviction?", "collection": "e2e_col"},
+                headers=headers,
+            )
+        assert qa_resp.status_code == 200
+        qa_body = qa_resp.json()
+        assert qa_body["abstained"] is False
+        assert qa_body["citations"][0]["document_id"] == doc_id
+
+        # 6. Delete document & verify searchable chunks removed + Q&A abstains
+        del_resp = client.delete(f"/api/v1/knowledge/documents/{doc_id}", headers=headers)
+        assert del_resp.status_code == 200
+        assert del_resp.json()["status"] == "DELETED"
+        assert del_resp.json()["deleted_chunks"] >= 1
+
+        after_search = client.post(
+            "/api/v1/knowledge/search",
+            json={"query": "DiskPressure kubectl describe pod", "collection": "e2e_col"},
+            headers=headers,
+        )
+        assert after_search.status_code == 200
+        assert after_search.json()["total_hits"] == 0
+
+        after_qa = client.post(
+            "/api/v1/knowledge/query",
+            json={"question": "How do I handle pod eviction?", "collection": "e2e_col"},
+            headers=headers,
+        )
+        assert after_qa.status_code == 200
+        assert after_qa.json()["abstained"] is True
+        assert after_qa.json()["abstention_reason"] == "no_relevant_sources"
