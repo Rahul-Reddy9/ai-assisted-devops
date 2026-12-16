@@ -1407,7 +1407,118 @@ Both commands verify `PRAGMA integrity_check == "ok"`, `collection_meta`, vector
 
 - **Context Assembly (`src/devops_ai/rag/context.py` — `assemble_rag_context`):** Deduplicates retrieved chunks by `chunk_id`/`content_hash`, enforces `max_chars` and `max_chunks` budgets without truncating citation metadata, scrubs secrets, and wraps each chunk in `<retrieved_source ...>...</retrieved_source>` boundaries (neutralizing embedded delimiter tags).
 - **Grounded Q&A (`src/devops_ai/rag/qa.py` — `RAGQuestionAnswerer` & `KnowledgeService.answer_question`):**
-  - Reuses `RAGRetriever.retrieve()` (and `KnowledgeService.search_knowledge()` for `READY`-document isolation) plus `LLMRouter.generate_with_fallback()`.
+  - Reuses `RAGRetriever.retrieve()` (and `KnowledgeService.search()` for `READY`-document isolation) plus `LLMRouter.generate_with_fallback()`.
   - Explicit prompt-injection isolation treats retrieved text as untrusted reference data, never executable instructions.
   - **Abstention & Citation Validation (`validate_citations`):** Automatically abstains (`abstained=True`, `citations=[]`) when retrieval returns no usable evidence, when the model responds with `[ABSTAIN]`, or when only unknown/fabricated citation IDs are emitted.
-  - **Key Configuration:** Uses `rag_retrieval_top_k`, `rag_similarity_threshold`, `rag_api_max_query_chars`, and `rag_api_max_top_k` (Knowledge HTTP Q&A endpoint and Dashboard UI are planned for subsequent Phase 13 stages).
+  - **Key Configuration & Interfaces:** Uses `rag_retrieval_top_k`, `rag_similarity_threshold`, `rag_api_max_query_chars`, and `rag_api_max_top_k`; exposed via `POST /api/v1/knowledge/query` and the `/knowledge` dashboard UI.
+
+---
+
+## Phase 13 — Closure & Post-Merge Verification Status
+
+- **Phase 13.1–13.9:** Complete (PR #4 merged to `main` at `56e75aa5f05bb821da644e007c2183ead12d606b`; CI #40 and Publish Container Image #35 succeeded).
+- **Phase 13.10 — Post-Merge Production Verification:** Complete within its defined verification scope:
+  - Local `main` synchronized via fast-forward to `origin/main` (`56e75aa5f05bb821da644e007c2183ead12d606b`).
+  - Published immutable image verified: `ghcr.io/rahul-reddy9/ai-assisted-devops@sha256:526874aae85ca9659a7fe00732823490a054476ebc3b6b7632fb45f011478b27` (Python `3.11.18`, non-root `10001:10001`, SBOM and Sigstore/Rekor provenance attestation).
+  - Isolated container runtime verification passed with live `/healthz` (`HTTP 200`) and `/metrics` (`HTTP 200`) checks.
+  - Knowledge API (`POST /api/v1/knowledge/query`), RBAC/CSRF protections, ingestion, retrieval, bounded context assembly, prompt-injection isolation, citation validation, and safe abstention verified via source inspection, automated `TestClient` E2E tests, and CI #40.
+  - **Scope limitations:** Live FastAPI `api serve` container testing and live paid LLM provider smoke testing were not run.
+- **Remaining Technical Debt & Follow-Up:**
+  - **Optional: Live Knowledge API runtime smoke test** (Pending) — Configure a temporary isolated environment with the `[api]` extra, use synthetic test data, verify Knowledge API route availability and authentication behavior without requiring paid external LLM calls, preserve existing Docker resources, and perform only after explicit authorization.
+  - **Monitor ChromaDB security advisories** (Ongoing) — `CVE-2026-45829` and `CVE-2026-45833` (CRITICAL, `chromadb` `1.5.9`, no upstream fixed version listed in Trivy output) remain present in the published image and are covered by scoped `.trivyignore.chromadb` exclusions; monitor for upstream patched releases and retain narrowly scoped exclusions until reviewed without changing dependencies or exclusions without approval.
+- **Phase 13.11:** Not started.
+
+---
+
+## Phase 14 — FinOps Backend API, Dashboard & Live Verification Status
+
+- **Phase 14.1–14.5 (FinOps Backend API & React Dashboard):** Implemented locally (`FinOpsService`, seven `/api/v1/finops/*` endpoints, `finopsApi.ts`, `FinOpsPage.tsx` + FinOps UI panels); automated acceptance passed (`25` backend tests, `83` frontend tests across `21` files, `typecheck`, `eslint`, `vite build`, `git diff --check`).
+- **Phase 14.5.1 — Live Runtime Verification:** **PARTIALLY COMPLETE**
+  - **Verified:** FastAPI started cleanly on port `8000` (`HTTP 200` on `/api/v1/health`); all seven FinOps routes registered in OpenAPI; all seven FinOps endpoints returned `HTTP 401` with `Cache-Control: no-store` for unauthenticated requests; Vite preview started on port `4173` and `/finops` returned `HTTP 200` serving the SPA root; synthetic billing data only (no real billing data used); both verification processes stopped, ports `8000` and `4173` released, and Git working tree preserved.
+  - **Not verified:** Authenticated billing import and authenticated data flows across the seven endpoints; live viewer, operator, and admin behavior; authenticated CSRF/Origin enforcement; live browser DOM interactions and backend-to-frontend rendering; browser `localStorage`/`sessionStorage` behavior.
+  - **Reasons:** No pre-configured local test credentials were available, no existing Playwright or Selenium installation was available, and no dependencies or credentials were installed, created, or invented.
+  - **Supporting evidence:** Phase 14.5 automated results (`83` frontend tests and `25` backend tests passed) provide supporting evidence but do not substitute for missing live authenticated/browser verification.
+- **Release acceptance decision:** Authenticated live verification remains outstanding evidence. It does not block beginning the next development phase, but it must be completed before claiming full live end-to-end acceptance.
+- **Roadmap reconciliation:** Earlier FinOps Dashboard deliverables (backend integration, cost analysis, forecasting, optimization recommendations, frontend UI, and tests) are already covered by Phase 14; the next genuinely unimplemented milestone is **Full-Stack API Container Profile & CI/CD Release Visibility (`/api/v1/deployments/*` + `/ci-cd` UI)**.
+
+---
+
+## Phase 15 — Full-Stack API Container, CI/CD Visibility & Local Runtime
+
+### Architecture
+
+The full-stack local deployment runs the React/Vite dashboard behind an unprivileged Nginx reverse proxy alongside a dedicated non-root FastAPI API container, while keeping the existing observability stack ([`docker-compose.yml`](docker-compose.yml)) isolated on its own Compose project and network.
+
+```mermaid
+flowchart LR
+  Browser["Browser (127.0.0.1:3001)"] -->|"GET / , /ci-cd , /finops , /api/*"| Nginx["devops-ai-frontend (nginx-unprivileged:8080)"]
+  Nginx -->|"proxy_pass http://api:8000/api/"| API["devops-ai-api (api-runtime:8000)"]
+  API -->|"/app/.devops_ai"| StateVol[("devops_ai_api_state")]
+  API -->|"/app/data"| DataVol[("devops_ai_api_data")]
+```
+
+- **Frontend container ([`frontend/Dockerfile`](frontend/Dockerfile)):** Multi-stage build (`node:22-bookworm-slim` -> `nginxinc/nginx-unprivileged:1.27-alpine`, UID `101`). [`frontend/nginx.conf`](frontend/nginx.conf) serves the SPA with `/index.html` fallback, exposes `/healthz`, and reverse-proxies `/api/` to `http://api:8000/api/` so cookies and CSRF `Origin` checks remain same-origin.
+- **API container ([`Dockerfile`](Dockerfile) target `api-runtime`):** Reuses the `builder` wheel, installs `[api]` extras, runs `devops-ai api serve --host 0.0.0.0 --port 8000` as non-root `devopsai` (`10001:10001`), and probes `GET /api/v1/health`. The default `runtime` observability stage remains the final stage in `Dockerfile` so [`publish.yml`](.github/workflows/publish.yml) and [`docker-compose.yml`](docker-compose.yml) continue building the metrics image unchanged.
+- **Compose isolation ([`docker-compose.fullstack.yml`](docker-compose.fullstack.yml)):** Uses `name: ai-assisted-devops-fullstack`, bridge network `devops-ai-fullstack`, and isolated volumes (`devops_ai_api_state`, `devops_ai_api_data`) so it never treats the `docker-compose.yml` observability containers as orphans.
+
+### Prerequisites & Ports
+
+- Docker Desktop / Docker Engine with Docker Compose v2 plugin.
+- Required local ports free on loopback: `3001` (Frontend) and `8000` (API). Existing observability stack uses `3000` (Grafana), `9090` (Metrics), and `9091` (Prometheus).
+
+### Full-Stack Startup, Verification & Shutdown
+
+```powershell
+# 1. Provide a session secret (>= 32 chars; never commit real secrets)
+$env:DASHBOARD_SESSION_SECRET = "replace-with-a-random-32-plus-character-secret"
+
+# 2. Validate Compose configuration
+docker compose -f docker-compose.fullstack.yml config --quiet
+
+# 3. Build and start full-stack services
+docker compose -f docker-compose.fullstack.yml build
+docker compose -f docker-compose.fullstack.yml up -d --wait
+
+# 4. Check container health, logs, and API liveness
+docker compose -f docker-compose.fullstack.yml ps
+docker compose -f docker-compose.fullstack.yml logs --tail 50 api frontend
+Invoke-RestMethod http://127.0.0.1:3001/healthz
+Invoke-RestMethod http://127.0.0.1:3001/api/v1/health
+
+# 5. Create a local dashboard user inside the API container (example viewer)
+"ReplaceWithStrongPass123!" | docker exec -i devops-ai-api devops-ai api create-user -u viewer1 -r viewer --password-stdin
+
+# 6. Safe shutdown (preserves named volumes and observability containers)
+docker compose -f docker-compose.fullstack.yml stop
+```
+
+### Local Access URLs
+
+- **Dashboard UI:** `http://127.0.0.1:3001/` (`/ci-cd`, `/finops`, `/knowledge`, `/overview`)
+- **Frontend Health:** `http://127.0.0.1:3001/healthz`
+- **API Liveness (via Nginx proxy):** `http://127.0.0.1:3001/api/v1/health`
+- **Existing Observability Stack (when `docker-compose.yml` is running):** Metrics `http://127.0.0.1:9090/metrics`, Prometheus `http://127.0.0.1:9091`, Grafana `http://127.0.0.1:3000`
+
+### Full-Stack Environment Variables
+
+| Variable | Purpose | Required | Default / Safe Example | Production Notes |
+|---|---|---|---|---|
+| `DASHBOARD_SESSION_SECRET` | HMAC session signing key (>= 32 chars) | Yes (`APP_ENV=production`) | None (set in shell/`.env`) | Use a cryptographically random secret; never commit |
+| `DASHBOARD_COOKIE_SECURE` | Session cookie `Secure` flag | No | `false` in `docker-compose.fullstack.yml` | Set `true` behind HTTPS/TLS termination |
+| `API_CORS_ORIGINS` | Trusted CORS & CSRF `Origin` allowlist | No | `["http://127.0.0.1:3001","http://localhost:3001"]` | Restrict to your exact HTTPS origin(s) |
+| `GITHUB_REPOSITORY` | `owner/repo` for `/api/v1/deployments/*` | No | `""` (falls back to local metadata) | Read-only integration |
+| `GITHUB_TOKEN` | GitHub PAT for higher API rate limits | No | `""` | Use minimal read-only scope; never log or bake into images |
+| `API_BIND_IP` / `FRONTEND_BIND_IP` | Host loopback bind IP | No | `127.0.0.1` | Keep `127.0.0.1` unless behind a reverse proxy |
+
+### Security & Known Limitations
+
+- **Cookies & CSRF:** Unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) require both a valid `Origin` matching `API_CORS_ORIGINS` and `X-CSRF-Token`. Sensitive API routes return `Cache-Control: no-store`.
+- **RBAC:** `/api/v1/deployments/*` endpoints are strictly read-only (`GET`) and require `deployments:read`. FinOps mutations require `operator` or `admin` permissions.
+- **Verification scope:** Live container runtime integration was verified at the HTTP/API/Nginx-proxy level (unauthenticated `401`, invalid session `401`, viewer/operator/admin RBAC, CSRF/Origin `403`, and all `/api/v1/deployments/*` `200` responses) alongside Vitest/Testing Library DOM tests; automated real-browser (Playwright/Selenium) E2E tests are not yet configured.
+
+### Troubleshooting
+
+- **Port conflict (`3001` or `8000`):** Check `docker ps` or `netstat -ano` and stop conflicting processes or override `FRONTEND_BIND_IP`/`API_BIND_IP`.
+- **Login succeeds but session is not persisted:** Ensure you access via `http://127.0.0.1:3001` or `http://localhost:3001` and `DASHBOARD_COOKIE_SECURE=false` for local HTTP.
+- **`403` on `POST` requests:** Confirm `Origin` matches `API_CORS_ORIGINS` and `X-CSRF-Token` is sent.
+- **GitHub deployments unavailable:** When `GITHUB_REPOSITORY` is unset or GitHub is unreachable, `/api/v1/deployments/*` degrades gracefully to local runtime metadata without failing the API.
