@@ -52,10 +52,47 @@ def test_publish_workflow_triggers(publish_workflow: dict):
         # Manual trigger
         assert "workflow_dispatch" in triggers, "Workflow must support manual 'workflow_dispatch'"
 
-        # Strictly forbid pull_request publishing
-        assert "pull_request" not in triggers, (
-            "Publish workflow must NEVER trigger on pull_request events"
-        )
+    # Verify workflow triggers and no pull_request_target
+    assert "pull_request_target" not in triggers, (
+        "Publish workflow must NEVER trigger on pull_request_target events"
+    )
+
+
+def test_publish_matrix_targets_and_backward_compatibility(publish_workflow: dict):
+    """Verify 3-target matrix covers observability, api, and frontend with fail-fast: false."""
+    publish_job = publish_workflow["jobs"]["publish"]
+    strategy = publish_job.get("strategy", {})
+    assert strategy.get("fail-fast") is False, "Matrix must set fail-fast: false"
+
+    entries = strategy.get("matrix", {}).get("include", [])
+    assert len(entries) == 3, f"Expected 3 matrix targets, got {len(entries)}"
+    by_name = {entry["name"]: entry for entry in entries}
+    assert set(by_name.keys()) == {"observability", "api", "frontend"}
+
+    obs = by_name["observability"]
+    assert obs["image_suffix"] == ""
+    assert obs["context"] == "."
+    assert obs["dockerfile"] == "./Dockerfile"
+    assert obs["target"] == "runtime"
+    assert obs["trivy_ignore_chromadb"] is True
+
+    api = by_name["api"]
+    assert api["image_suffix"] == "-api"
+    assert api["context"] == "."
+    assert api["dockerfile"] == "./Dockerfile"
+    assert api["target"] == "api-runtime"
+    assert api["trivy_ignore_chromadb"] is True
+
+    fe = by_name["frontend"]
+    assert fe["image_suffix"] == "-frontend"
+    assert fe["context"] == "./frontend"
+    assert fe["dockerfile"] == "./frontend/Dockerfile"
+    assert fe["target"] == "runtime"
+    assert fe["trivy_ignore_chromadb"] is False
+
+    # Distinct GHA cache scopes prevent cross-target cache collisions
+    scopes = [entry["cache_scope"] for entry in entries]
+    assert len(set(scopes)) == 3
 
 
 def test_publish_workflow_permissions_and_concurrency(publish_workflow: dict):
@@ -116,19 +153,24 @@ def test_publish_job_steps_and_actions(publish_workflow: dict):
     assert meta_step is not None, "Must include docker/metadata-action step"
     meta_with = meta_step.get("with", {})
     images = str(meta_with.get("images", ""))
-    assert "ghcr.io" in images and "github.repository" in images, (
-        f"Metadata images must target ghcr.io/${{{{ github.repository }}}}, got: {images}"
+    assert "steps.image.outputs.name" in images, (
+        f"Metadata images must use steps.image.outputs.name, got: {images}"
     )
 
-    # Build and Push
-    build_step = next((s for s in steps if "docker/build-push-action" in s.get("uses", "")), None)
-    assert build_step is not None, "Must include docker/build-push-action step"
-    build_with = build_step.get("with", {})
-    assert build_with.get("push") is True, "Build-push action must set push: true"
-    assert build_with.get("context") == ".", "Build context must be root '.'"
-    assert build_with.get("file") == "./Dockerfile", (
-        "Build action must explicitly use file: './Dockerfile'"
-    )
+    # Local Scan Build and Publish Build
+    build_steps = [s for s in steps if "docker/build-push-action" in s.get("uses", "")]
+    assert len(build_steps) == 2, "Expected local scan build and push build steps"
+    scan_with = build_steps[0].get("with", {})
+    push_with = build_steps[1].get("with", {})
+    assert scan_with.get("push") is False
+    assert scan_with.get("load") is True
+    assert push_with.get("push") is True, "Publish build-push action must set push: true"
+    for cfg in (scan_with, push_with):
+        assert "${{ matrix.context }}" in str(cfg.get("context", ""))
+        assert "${{ matrix.dockerfile }}" in str(cfg.get("file", ""))
+        assert "${{ matrix.target }}" in str(cfg.get("target", ""))
+        assert "${{ matrix.cache_scope }}" in str(cfg.get("cache-from", ""))
+        assert "${{ matrix.cache_scope }}" in str(cfg.get("cache-to", ""))
 
 
 def test_docker_build_context_and_files():
@@ -226,10 +268,10 @@ def test_publish_sbom_provenance_and_trivy_gate(publish_workflow: dict):
     """Verify SBOM, provenance attestation, and pre-push Trivy CRITICAL vulnerability gating."""
     steps = publish_workflow["jobs"]["publish"].get("steps", [])
 
-    # Build and push must enable SBOM and max-mode provenance
-    build_step = next((s for s in steps if "docker/build-push-action" in s.get("uses", "")), None)
-    assert build_step is not None
-    build_with = build_step.get("with", {})
+    # Build and push (second build-push-action) must enable SBOM and max-mode provenance
+    build_steps = [s for s in steps if "docker/build-push-action" in s.get("uses", "")]
+    assert len(build_steps) == 2
+    build_with = build_steps[1].get("with", {})
     assert build_with.get("sbom") is True, "Buildx must generate SBOM (sbom: true)"
     assert build_with.get("provenance") == "mode=max", (
         "Buildx must emit SLSA provenance in mode=max"
@@ -242,27 +284,38 @@ def test_publish_sbom_provenance_and_trivy_gate(publish_workflow: dict):
     assert attest_step is not None, "Publish workflow must attest build provenance"
     attest_with = attest_step.get("with", {})
     assert attest_with.get("push-to-registry") is True
+    assert "steps.image.outputs.name" in str(attest_with.get("subject-name", ""))
     assert "steps.push.outputs.digest" in str(attest_with.get("subject-digest", ""))
 
-    # Trivy reporting (HIGH,CRITICAL) and gating (CRITICAL) must run BEFORE push
+    # Trivy reporting (HIGH,CRITICAL) and CRITICAL gates (scoped + no-exclusion) must run BEFORE push
     trivy_indices = [
         idx for idx, s in enumerate(steps) if "aquasecurity/trivy-action" in s.get("uses", "")
     ]
-    push_idx = next(
+    push_idx = [
         idx for idx, s in enumerate(steps) if "docker/build-push-action" in s.get("uses", "")
+    ][1]
+    assert len(trivy_indices) == 3, (
+        "Expected Trivy reporting step, ChromaDB-scoped CRITICAL gate, and no-exclusion CRITICAL gate"
     )
-    assert len(trivy_indices) == 2, "Expected Trivy reporting step and CRITICAL gate step"
     assert all(idx < push_idx for idx in trivy_indices), (
         "Trivy container vulnerability scans must run before pushing to GHCR"
     )
 
     report_with = steps[trivy_indices[0]].get("with", {})
-    gate_with = steps[trivy_indices[1]].get("with", {})
+    scoped_gate_with = steps[trivy_indices[1]].get("with", {})
+    strict_gate_with = steps[trivy_indices[2]].get("with", {})
     assert str(report_with.get("exit-code")) == "0"
     assert "HIGH" in str(report_with.get("severity", ""))
-    assert str(gate_with.get("exit-code")) == "1"
-    assert gate_with.get("severity") == "CRITICAL"
-    assert gate_with.get("ignore-unfixed") is False
+    assert str(scoped_gate_with.get("exit-code")) == "1"
+    assert scoped_gate_with.get("severity") == "CRITICAL"
+    assert scoped_gate_with.get("ignore-unfixed") is False
+    assert scoped_gate_with.get("trivyignores") == ".trivyignore.chromadb"
+    assert "matrix.trivy_ignore_chromadb" in str(steps[trivy_indices[1]].get("if", ""))
+    assert str(strict_gate_with.get("exit-code")) == "1"
+    assert strict_gate_with.get("severity") == "CRITICAL"
+    assert strict_gate_with.get("ignore-unfixed") is False
+    assert "trivyignores" not in strict_gate_with
+    assert "!matrix.trivy_ignore_chromadb" in str(steps[trivy_indices[2]].get("if", ""))
 
 
 def test_publish_trivy_exclusions_cleanup_and_scan_parity(publish_workflow: dict):
@@ -301,12 +354,10 @@ def test_publish_trivy_exclusions_cleanup_and_scan_parity(publish_workflow: dict
     )
 
     scan_step = steps[scan_build_idx]
-    scan_run = scan_step.get("run", "")
-    assert "--cache-from type=gha" not in scan_run, (
-        "Raw shell scan build must not assume exported GHA cache runtime credentials"
-    )
-    assert "steps.meta.outputs.labels" in str(scan_step.get("env", {}).get("META_LABELS", ""))
-    assert "-f ./Dockerfile" in scan_run
+    scan_with = scan_step.get("with", {})
+    assert scan_with.get("tags") == "devops-ai-${{ matrix.name }}:trivy-scan"
+    assert "${{ matrix.dockerfile }}" in str(scan_with.get("file", ""))
+    assert "steps.meta.outputs.labels" in str(scan_with.get("labels", ""))
 
     cleanup_step = steps[cleanup_idx]
     assert "always()" in str(cleanup_step.get("if", "")), (

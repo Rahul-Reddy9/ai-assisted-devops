@@ -92,3 +92,37 @@ docker compose down
 ```
 
 Never run `docker compose down -v` in production; `-v` permanently removes all named volumes.
+
+## 8. Full-Stack API & Frontend GHCR Deployment, Verification & Rollback
+
+When deploying the full-stack UI and API from published GHCR images via `docker-compose.fullstack.yml`:
+
+1. **Authenticate if packages are private:**
+   ```bash
+   echo "$CR_PAT" | docker login ghcr.io -u <username> --password-stdin
+   ```
+   *(Verify visibility and repository linkage in GitHub Package Settings after first publish.)*
+
+2. **Verify immutable digests and OIDC provenance before deployment:**
+   ```bash
+   docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops-api:latest
+   docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops-frontend:latest
+   gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops-api@sha256:<api-digest> --owner Rahul-Reddy9
+   gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops-frontend@sha256:<frontend-digest> --owner Rahul-Reddy9
+   ```
+
+3. **Deploy using matching pinned digests:**
+   ```powershell
+   $env:DEVOPS_AI_API_IMAGE = "ghcr.io/rahul-reddy9/ai-assisted-devops-api@sha256:<api-digest>"
+   $env:DEVOPS_AI_FRONTEND_IMAGE = "ghcr.io/rahul-reddy9/ai-assisted-devops-frontend@sha256:<frontend-digest>"
+   $env:DASHBOARD_SESSION_SECRET = "<strong-32-plus-char-secret>"
+   docker compose -f docker-compose.fullstack.yml up -d --wait
+   ```
+
+4. **Rollback to a previous known-good pair (preserving volumes):**
+   - Identify the previous known-good `@sha256:<prev-api-digest>` and `@sha256:<prev-frontend-digest>` from GitHub Actions `Publish Container Image` summaries or `docker buildx imagetools inspect`.
+   - Re-export `DEVOPS_AI_API_IMAGE` and `DEVOPS_AI_FRONTEND_IMAGE` with the previous digests and run:
+     ```powershell
+     docker compose -f docker-compose.fullstack.yml up -d --wait
+     ```
+   - Never run `docker compose -f docker-compose.fullstack.yml down -v` during rollback, as `-v` deletes `devops_ai_api_state` and `devops_ai_api_data`.
