@@ -1225,20 +1225,25 @@ The continuous security audit pipeline executes `pip-audit` against the installe
 
 Production container images for DevOps AI are automatically built and published to the **GitHub Container Registry (GHCR)** via [`.github/workflows/publish.yml`](.github/workflows/publish.yml).
 
-### 1. Image Registry Location
-Published container images are hosted at:
-```text
-ghcr.io/rahul-reddy9/ai-assisted-devops:<tag>
-```
+### 1. Image Registry Locations
+
+Published container images are hosted on GHCR across three independent matrix targets:
+
+| Target | Image Reference | Dockerfile / Target | Runtime Port |
+|---|---|---|---|
+| **Observability** | `ghcr.io/rahul-reddy9/ai-assisted-devops:<tag>` | `Dockerfile` (`runtime`) | `9090` |
+| **API Runtime** | `ghcr.io/rahul-reddy9/ai-assisted-devops-api:<tag>` | `Dockerfile` (`api-runtime`) | `8000` |
+| **Frontend** | `ghcr.io/rahul-reddy9/ai-assisted-devops-frontend:<tag>` | `frontend/Dockerfile` (`runtime`) | `8080` |
 
 ### 2. Automated Publishing Pipeline
 The publication workflow triggers automatically on:
-- **Pushes to `main` (Default Branch):** Publishes the branch tag (`main`), short commit SHA (`sha-<hash>`), and the `latest` tag (`type=raw,value=latest,enable={{is_default_branch}}`). Default-branch builds publish `latest`.
-- **Version Tags (`v*`):** Publishes semantic version tags (e.g., `1.0.0`, `1.0`, `1`) and short commit SHA tags (`sha-<hash>`). Version-tag builds do NOT publish `latest` unless explicitly configured.
-- **Manual Dispatch (`workflow_dispatch`):** Supports on-demand builds directly from the GitHub Actions console.
+- **Pushes to `main` (Default Branch):** Publishes `main`, short commit SHA (`sha-<hash>`), and `latest` (`type=raw,value=latest,enable={{is_default_branch}}`).
+- **Version Tags (`v*`):** Publishes semantic version tags (e.g., `1.0.0`, `1.0`, `1`) and `sha-<hash>`. Version-tag builds do NOT publish `latest`.
+- **Manual Dispatch (`workflow_dispatch`):** From `main`, publishes `main`, `latest`, and `sha-<hash>`; from a feature branch, publishes the sanitized branch tag and `sha-<hash>` (never `latest`); from a version tag, publishes version tags and `sha-<hash>`.
 - **Publish Concurrency Safety:** Sets `concurrency.cancel-in-progress: false` so active `main` or release tag publications are not cancelled mid-push.
-- **Pre-Push Trivy Vulnerability Gates:** Before logging into GHCR or pushing, `aquasecurity/trivy-action` (`ignore-unfixed: false`) prints a `HIGH,CRITICAL` report (`exit-code: "0"`) and fails the job (`exit-code: "1"`) on any `CRITICAL` finding outside a temporary `.trivyignore.chromadb` covering only the four documented ChromaDB exceptions (cleaned up via `if: always()`).
-- **SBOM & OIDC Provenance Attestations:** `docker/build-push-action` generates BuildKit SPDX SBOMs (`sbom: true`) and SLSA provenance (`provenance: mode=max`) in the OCI index, and `actions/attest-build-provenance` signs and pushes GitHub OIDC SLSA provenance (`push-to-registry: true`). Standalone Cosign container manifest signing is not currently configured (see [`SECURITY.md`](SECURITY.md)).
+- **Pre-Push Trivy Vulnerability Gates:** Before logging into GHCR or pushing, each matrix leg scans only its own locally loaded image with `aquasecurity/trivy-action` (`ignore-unfixed: false`), prints a `HIGH,CRITICAL` report (`exit-code: "0"`), and fails (`exit-code: "1"`) on any `CRITICAL` finding. Temporary `.trivyignore.chromadb` exclusions (the 4 documented unpatched ChromaDB CVEs) apply **only** to `observability` and `api` (`matrix.trivy_ignore_chromadb: true`); `frontend` runs with **zero** exclusions. A passing scan does not imply zero vulnerabilities.
+- **SBOM & OIDC Provenance Attestations:** `docker/build-push-action` generates BuildKit SPDX SBOMs (`sbom: true`) and SLSA provenance (`provenance: mode=max`) in each OCI index, and `actions/attest-build-provenance` signs and pushes per-image GitHub OIDC SLSA provenance (`push-to-registry: true`). Standalone Cosign container manifest signing is not currently configured (see [`SECURITY.md`](SECURITY.md)).
+- **Package Visibility:** Newly published packages (`ai-assisted-devops-api`, `ai-assisted-devops-frontend`) inherit account default visibility; an operator should verify visibility and repository linkage in GitHub Package Settings after first publish.
 - *Pull requests never publish container images.*
 
 ### 3. Required GitHub Repository Package Permissions
@@ -1252,20 +1257,34 @@ permissions:
 ```
 Ensure that GitHub Actions is granted **Read and write permissions** under **Settings > Actions > General > Workflow permissions** in your repository.
 
-### 4. Pulling & Verifying Published Images
+### 4. Pulling, Deploying & Verifying Published Images
 For development evaluation, pull by tag; **for production deployments, pin a release tag (`v*`) or immutable SHA-256 digest (`@sha256:<digest>`)**:
 ```bash
-# Inspect image digest and OCI index metadata
+# Inspect image digest and OCI index metadata (replace image name for -api / -frontend)
 docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops:latest
+docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops-api:latest
+docker buildx imagetools inspect ghcr.io/rahul-reddy9/ai-assisted-devops-frontend:latest
 
 # Inspect raw OCI index JSON (including BuildKit SBOM and provenance descriptors)
 docker buildx imagetools inspect --raw ghcr.io/rahul-reddy9/ai-assisted-devops:latest
 
 # Pull by immutable SHA-256 digest
 docker pull ghcr.io/rahul-reddy9/ai-assisted-devops@sha256:<digest>
+docker pull ghcr.io/rahul-reddy9/ai-assisted-devops-api@sha256:<api-digest>
+docker pull ghcr.io/rahul-reddy9/ai-assisted-devops-frontend@sha256:<frontend-digest>
 
-# Verify GitHub OIDC-signed SLSA build provenance attestation
+# Verify GitHub OIDC-signed SLSA build provenance attestation per image
 gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops@sha256:<digest> --owner Rahul-Reddy9
+gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops-api@sha256:<api-digest> --owner Rahul-Reddy9
+gh attestation verify oci://ghcr.io/rahul-reddy9/ai-assisted-devops-frontend@sha256:<frontend-digest> --owner Rahul-Reddy9
+```
+
+To deploy the full-stack Compose runtime using pinned GHCR digests without building locally (preserving `devops_ai_api_state` and `devops_ai_api_data` volumes; never run `docker compose down -v`):
+```powershell
+$env:DEVOPS_AI_API_IMAGE = "ghcr.io/rahul-reddy9/ai-assisted-devops-api@sha256:<api-digest>"
+$env:DEVOPS_AI_FRONTEND_IMAGE = "ghcr.io/rahul-reddy9/ai-assisted-devops-frontend@sha256:<frontend-digest>"
+$env:DASHBOARD_SESSION_SECRET = "<strong-32-plus-char-secret>"
+docker compose -f docker-compose.fullstack.yml up -d --wait
 ```
 
 ### 5. Running the Published Image

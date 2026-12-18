@@ -23,9 +23,40 @@ permissions:
 
 jobs:
   publish:
-    name: Build & Publish Container Image
+    name: Build & Publish (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: observability
+            image_suffix: ""
+            context: "."
+            dockerfile: "./Dockerfile"
+            target: "runtime"
+            cache_scope: "observability-runtime"
+            trivy_ignore_chromadb: true
+            title: "DevOps AI"
+            description: "Production container image for Unified AI-Assisted DevOps Platform"
+          - name: api
+            image_suffix: "-api"
+            context: "."
+            dockerfile: "./Dockerfile"
+            target: "api-runtime"
+            cache_scope: "api-runtime"
+            trivy_ignore_chromadb: true
+            title: "DevOps AI API"
+            description: "Production FastAPI dashboard backend container image for DevOps AI"
+          - name: frontend
+            image_suffix: "-frontend"
+            context: "./frontend"
+            dockerfile: "./frontend/Dockerfile"
+            target: "runtime"
+            cache_scope: "frontend-runtime"
+            trivy_ignore_chromadb: false
+            title: "DevOps AI Frontend"
+            description: "Production React and Nginx frontend container image for DevOps AI"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,13 +66,13 @@ jobs:
 
       - name: Resolve Lowercase Image Name
         id: image
-        run: echo "name=$(printf '%s' 'ghcr.io/${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+        run: echo "name=$(printf '%s' 'ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Extract Docker Metadata & Tags
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -50,40 +81,37 @@ jobs:
             type=sha,prefix=sha-,format=short
             type=raw,value=latest,enable={{is_default_branch}}
           labels: |
-            org.opencontainers.image.title=DevOps AI
-            org.opencontainers.image.description=Production container image for Unified AI-Assisted DevOps Platform
+            org.opencontainers.image.title=${{ matrix.title }}
+            org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.vendor=Rahul Reddy
             org.opencontainers.image.licenses=Apache-2.0
 
       - name: Build Local Image for Vulnerability Scan
-        env:
-          META_LABELS: ${{ steps.meta.outputs.labels }}
-        run: |
-          label_args=()
-          while IFS= read -r label; do
-            if [ -n "$label" ]; then
-              label_args+=(--label "$label")
-            fi
-          done <<< "$META_LABELS"
-
-          docker buildx build \
-            --load \
-            "${label_args[@]}" \
-            -t devops-ai:trivy-scan \
-            -f ./Dockerfile \
-            .
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: devops-ai-${{ matrix.name }}:trivy-scan
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
 
       - name: Report Container Vulnerabilities (HIGH & CRITICAL)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "image"
-          image-ref: "devops-ai:trivy-scan"
+          image-ref: "devops-ai-${{ matrix.name }}:trivy-scan"
           format: "table"
           exit-code: "0"
           ignore-unfixed: false
           severity: "HIGH,CRITICAL"
 
       - name: Prepare Scoped ChromaDB Advisory Exclusions
+        if: matrix.trivy_ignore_chromadb
         # Match .github/workflows/ci.yml pip-audit policy: only the 4 verified upstream
         # ChromaDB advisories lacking PyPI fixes are excluded from CRITICAL gating.
         # Embedded local ChromaDB file store usage does not expose ChromaDB network endpoints.
@@ -104,15 +132,27 @@ jobs:
           EOF
 
       - name: Fail on Confirmed CRITICAL Vulnerabilities
+        if: matrix.trivy_ignore_chromadb
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "image"
-          image-ref: "devops-ai:trivy-scan"
+          image-ref: "devops-ai-${{ matrix.name }}:trivy-scan"
           format: "table"
           exit-code: "1"
           ignore-unfixed: false
           severity: "CRITICAL"
           trivyignores: ".trivyignore.chromadb"
+
+      - name: Fail on Confirmed CRITICAL Vulnerabilities (No Exclusions)
+        if: ${{ !matrix.trivy_ignore_chromadb }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "image"
+          image-ref: "devops-ai-${{ matrix.name }}:trivy-scan"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          severity: "CRITICAL"
 
       - name: Clean Up Temporary Trivy Ignore File
         if: always()
@@ -129,15 +169,17 @@ jobs:
         id: push
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
-          context: .
-          file: ./Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
           push: true
           sbom: true
           provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
