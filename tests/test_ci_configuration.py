@@ -191,3 +191,86 @@ def test_ci_actions_pinned_to_commit_sha(ci_workflow: dict):
                 assert sha_pattern.match(uses), (
                     f"Action '{uses}' in CI job '{job_name}' must be pinned to a 40-char commit SHA"
                 )
+
+
+def test_frontend_job_configuration(ci_workflow: dict):
+    """Verify frontend job runs npm ci, typecheck, lint, and Vitest with Node 22 cache."""
+    jobs = ci_workflow.get("jobs", {})
+    assert "frontend" in jobs, "CI workflow must declare 'frontend' job"
+    frontend_job = jobs["frontend"]
+    steps = frontend_job.get("steps", [])
+    step_commands = [s.get("run", "") for s in steps if "run" in s]
+
+    assert any("npm ci" in cmd for cmd in step_commands), "Frontend job must use 'npm ci'"
+    assert any("npm run typecheck" in cmd for cmd in step_commands), (
+        "Frontend job must run 'npm run typecheck'"
+    )
+    assert any("npm run lint" in cmd for cmd in step_commands), (
+        "Frontend job must run 'npm run lint'"
+    )
+    assert any("npm test" in cmd for cmd in step_commands), "Frontend job must run 'npm test'"
+
+    setup_node = next((s for s in steps if "actions/setup-node" in s.get("uses", "")), None)
+    assert setup_node is not None, "Frontend job must use actions/setup-node"
+    node_with = setup_node.get("with", {})
+    assert str(node_with.get("node-version")) == "22"
+    assert node_with.get("cache") == "npm"
+    assert node_with.get("cache-dependency-path") == "frontend/package-lock.json"
+
+
+def test_docker_validation_job_configuration(ci_workflow: dict):
+    """Verify docker-validation runs Compose, smoke, Playwright E2E, and safe cleanup."""
+    jobs = ci_workflow.get("jobs", {})
+    assert "docker-validation" in jobs, "CI workflow must declare 'docker-validation' job"
+    docker_job = jobs["docker-validation"]
+    assert docker_job.get("timeout-minutes") == 20
+    job_env = docker_job.get("env", {})
+    assert "COMPOSE_PROJECT_NAME" in job_env
+    assert job_env.get("E2E_BASE_URL") == "http://127.0.0.1:3001"
+
+    steps = docker_job.get("steps", [])
+    step_commands = "\n".join(s.get("run", "") for s in steps if "run" in s)
+
+    assert "docker compose -f docker-compose.yml config --quiet" in step_commands
+    assert "docker compose -f docker-compose.fullstack.yml config --quiet" in step_commands
+    assert "--wait" in step_commands
+    assert "exit 1" in step_commands
+    assert "scripts/smoke_fullstack.py" in step_commands
+    assert "playwright install --with-deps chromium" in step_commands
+    assert "playwright test" in step_commands
+    assert "down --remove-orphans" in step_commands
+    assert "down -v" not in step_commands
+
+    build_steps = [s for s in steps if "docker/build-push-action" in s.get("uses", "")]
+    assert len(build_steps) == 2
+    for step in build_steps:
+        assert step.get("with", {}).get("push") is False
+        assert step.get("with", {}).get("load") is True
+
+    upload_step = next((s for s in steps if "actions/upload-artifact" in s.get("uses", "")), None)
+    assert upload_step is not None
+    assert upload_step.get("if") == "failure()"
+
+    cleanup_step = next((s for s in steps if "down --remove-orphans" in s.get("run", "")), None)
+    assert cleanup_step is not None
+    assert cleanup_step.get("if") == "always()"
+
+
+def test_frontend_nginx_security_and_cache_configuration():
+    """Verify frontend/nginx.conf configures security headers, cache policy, proxy, and SPA fallback."""
+    nginx_conf = REPO_ROOT / "frontend" / "nginx.conf"
+    assert nginx_conf.is_file(), "frontend/nginx.conf must exist"
+    content = nginx_conf.read_text(encoding="utf-8")
+
+    assert 'X-Content-Type-Options "nosniff"' in content
+    assert 'X-Frame-Options "DENY"' in content
+    assert 'Referrer-Policy "strict-origin-when-cross-origin"' in content
+    assert "Content-Security-Policy" in content
+    assert "location = /index.html" in content
+    assert "no-cache, no-store, must-revalidate" in content
+    assert "location /assets/" in content
+    assert "immutable" in content
+    assert "location /api/" in content
+    assert "proxy_pass http://api:8000/api/;" in content
+    assert "location = /healthz" in content
+    assert "try_files $uri $uri/ /index.html;" in content
