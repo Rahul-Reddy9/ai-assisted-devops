@@ -268,3 +268,51 @@ def test_env_production_example_structure():
     # Ensure no unredacted live secrets are present
     assert "AIzaSy" not in content, "Real Google API keys must not be in template"
     assert "YOUR_GEMINI_API_KEY_HERE" in content
+
+
+def test_compose_resource_limits_and_log_rotation(compose_data: dict):
+    """Verify approved CPU/memory limits, reservations, and json-file log rotation across all services."""
+    fullstack_file = REPO_ROOT / "docker-compose.fullstack.yml"
+    assert fullstack_file.is_file(), f"docker-compose.fullstack.yml not found at {fullstack_file}"
+    fullstack_data = yaml.safe_load(fullstack_file.read_text(encoding="utf-8"))
+    assert isinstance(fullstack_data, dict)
+
+    expected_observability = {
+        "devops-ai": ("1.0", "512m", "128m", "9090"),
+        "prometheus": ("1.0", "512m", "128m", "9091"),
+        "grafana": ("1.0", "512m", "128m", "3000"),
+    }
+    expected_fullstack = {
+        "api": ("1.0", "1024m", "256m", "8000"),
+        "frontend": ("0.5", "128m", "32m", "3001"),
+    }
+
+    assert set(compose_data["services"].keys()) == set(expected_observability.keys())
+    assert set(fullstack_data["services"].keys()) == set(expected_fullstack.keys())
+
+    for data, expected in (
+        (compose_data, expected_observability),
+        (fullstack_data, expected_fullstack),
+    ):
+        for svc_name, (cpus, mem_limit, mem_res, port) in expected.items():
+            svc = data["services"][svc_name]
+            assert str(svc.get("cpus")) == cpus
+            assert svc.get("mem_limit") == mem_limit
+            assert svc.get("mem_reservation") == mem_res
+            assert svc.get("restart") == "unless-stopped"
+            assert "healthcheck" in svc
+            assert any("127.0.0.1" in str(p) and port in str(p) for p in svc.get("ports", []))
+
+            logging_cfg = svc.get("logging", {})
+            assert logging_cfg.get("driver") == "json-file"
+            opts = logging_cfg.get("options", {})
+            assert opts.get("max-size") == "10m"
+            assert opts.get("max-file") == "3"
+
+    assert fullstack_data["services"]["frontend"]["depends_on"]["api"]["condition"] == (
+        "service_healthy"
+    )
+    assert {"devops_ai_api_state", "devops_ai_api_data"}.issubset(
+        set(fullstack_data.get("volumes", {}).keys())
+    )
+    assert "devops-ai-fullstack" in fullstack_data.get("networks", {})

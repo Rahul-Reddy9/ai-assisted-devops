@@ -40,6 +40,14 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    cpus: "1.0"
+    mem_limit: 1024m
+    mem_reservation: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - devops-ai-fullstack
 
@@ -61,6 +69,14 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    cpus: "0.5"
+    mem_limit: 128m
+    mem_reservation: 32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - devops-ai-fullstack
 

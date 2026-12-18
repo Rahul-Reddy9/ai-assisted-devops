@@ -33,6 +33,14 @@ services:
       retries: 3
       start_period: 5s
     restart: unless-stopped
+    cpus: "1.0"
+    mem_limit: 512m
+    mem_reservation: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - devops-ai-network
 
@@ -59,6 +67,14 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+    cpus: "1.0"
+    mem_limit: 512m
+    mem_reservation: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - devops-ai-network
 
@@ -86,6 +102,14 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+    cpus: "1.0"
+    mem_limit: 512m
+    mem_reservation: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - devops-ai-network
 

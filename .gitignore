@@ -172,3 +172,7 @@ cython_debug/
 
 # DevOps AI local runtime incident storage
 .devops_ai/
+
+# Playwright E2E generated artifacts
+frontend/playwright-report/
+frontend/test-results/
