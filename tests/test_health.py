@@ -217,6 +217,23 @@ def test_http_server_bounded_concurrency_rejects_with_503_and_recovers():
         server.start()
         port = server.bound_port
         results = []
+        assert server._server is not None
+        original_process_request_thread = server._server.process_request_thread
+        released_count = 0
+        released_lock = threading.Lock()
+        all_released = threading.Event()
+
+        def tracked_process_request_thread(request, client_address):
+            nonlocal released_count
+            try:
+                original_process_request_thread(request, client_address)
+            finally:
+                with released_lock:
+                    released_count += 1
+                    if released_count >= 2:
+                        all_released.set()
+
+        server._server.process_request_thread = tracked_process_request_thread
 
         def fetch_healthz():
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4.0)
@@ -254,12 +271,19 @@ def test_http_server_bounded_concurrency_rejects_with_503_and_recovers():
             t1.join(timeout=3.0)
             t2.join(timeout=3.0)
             assert results == [200, 200]
+            assert all_released.wait(timeout=3.0), (
+                "Server worker threads did not release semaphore permits in time"
+            )
 
             # Semaphore permits must recover so next request succeeds with 200
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3.0) as ok_resp:
                 assert ok_resp.status == 200
         finally:
             release_gate.set()
+            if t1.is_alive():
+                t1.join(timeout=1.0)
+            if t2.is_alive():
+                t2.join(timeout=1.0)
             server.stop()
 
 
