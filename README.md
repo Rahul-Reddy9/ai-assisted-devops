@@ -1514,7 +1514,22 @@ docker compose -f docker-compose.fullstack.yml stop
 
 - **Cookies & CSRF:** Unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) require both a valid `Origin` matching `API_CORS_ORIGINS` and `X-CSRF-Token`. Sensitive API routes return `Cache-Control: no-store`.
 - **RBAC:** `/api/v1/deployments/*` endpoints are strictly read-only (`GET`) and require `deployments:read`. FinOps mutations require `operator` or `admin` permissions.
-- **Verification scope:** Live container runtime integration was verified at the HTTP/API/Nginx-proxy level (unauthenticated `401`, invalid session `401`, viewer/operator/admin RBAC, CSRF/Origin `403`, and all `/api/v1/deployments/*` `200` responses) alongside Vitest/Testing Library DOM tests; automated real-browser (Playwright/Selenium) E2E tests are not yet configured.
+- **Verification scope:** Live container runtime integration was verified at the HTTP/API/Nginx-proxy level (unauthenticated `401`, invalid session `401`, viewer/operator/admin RBAC, CSRF/Origin `403`, and all `/api/v1/deployments/*` `200` responses) alongside Vitest/Testing Library DOM tests; automated Playwright Chromium E2E tests (`frontend/e2e/`) and live HTTP/security-header smoke checks (`scripts/smoke_fullstack.py`) are integrated into CI (`docker-validation` job) against the full Nginx + `api-runtime` Compose stack.
+
+### Container Smoke & Browser E2E Verification
+
+Requires Docker Desktop / Docker Engine running locally:
+
+```powershell
+# With docker-compose.fullstack.yml running and temporary E2E users created:
+python scripts/smoke_fullstack.py
+Set-Location frontend
+$env:E2E_BASE_URL = "http://127.0.0.1:3001"
+$env:E2E_VIEWER_USER = "viewer1"; $env:E2E_VIEWER_PASS = "<viewer-pass>"
+$env:E2E_OPERATOR_USER = "operator1"; $env:E2E_OPERATOR_PASS = "<operator-pass>"
+$env:E2E_ADMIN_USER = "admin1"; $env:E2E_ADMIN_PASS = "<admin-pass>"
+npm run test:e2e
+```
 
 ### Troubleshooting
 
