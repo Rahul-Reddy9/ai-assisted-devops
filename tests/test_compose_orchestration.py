@@ -347,10 +347,9 @@ def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_dat
         "DevOpsAITargetDown": ("critical", "1m", 'up{job="devops-ai"}'),
         "PrometheusTargetDown": ("warning", "2m", 'up{job="prometheus"}'),
         "DevOpsAIHighSystemCPU": ("warning", "5m", "devops_ai_system_cpu_usage_percent"),
+        "DevOpsAIAPIHigh5xxRate": ("critical", "5m", "devops_ai_api_http_requests_total"),
     }
     assert set(rules_by_name.keys()) == set(expected_rules.keys())
-    # API 5xx alert remains deferred until fullstack api shares PROMETHEUS_MULTIPROC_DIR/scrape path.
-    assert "DevOpsAIAPIHigh5xxRate" not in rules_by_name
 
     for alert_name, (severity, duration, metric_fragment) in expected_rules.items():
         rule = rules_by_name[alert_name]
@@ -362,6 +361,21 @@ def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_dat
         assert (
             isinstance(annotations.get("description"), str) and annotations["description"].strip()
         )
+
+    api_expr = str(rules_by_name["DevOpsAIAPIHigh5xxRate"].get("expr", ""))
+    assert 'status_class="5xx"' in api_expr
+    assert "clamp_min(" in api_expr
+    assert "> 0.05" in api_expr
+    assert "increase(devops_ai_api_http_requests_total[5m])" in api_expr
+    assert ">= 10" in api_expr
+
+    # Both standalone and full-stack Prometheus configs must load /etc/prometheus/alerts.yml
+    fullstack_prom = yaml.safe_load(PROMETHEUS_FULLSTACK_CONFIG.read_text(encoding="utf-8"))
+    assert "/etc/prometheus/alerts.yml" in fullstack_prom.get("rule_files", [])
+    standalone_jobs = {j["job_name"] for j in prometheus_data.get("scrape_configs", [])}
+    fullstack_jobs = {j["job_name"] for j in fullstack_prom.get("scrape_configs", [])}
+    assert standalone_jobs == {"devops-ai", "prometheus"}
+    assert fullstack_jobs == {"devops-ai", "prometheus", "devops-ai-api"}
 
 
 def test_monitoring_bridge_override_and_prometheus_drift(prometheus_data: dict) -> None:
