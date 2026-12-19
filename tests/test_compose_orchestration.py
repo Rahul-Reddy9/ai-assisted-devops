@@ -9,7 +9,9 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
+BRIDGE_COMPOSE_FILE = REPO_ROOT / "docker-compose.monitoring-bridge.yml"
 PROMETHEUS_CONFIG = REPO_ROOT / "prometheus" / "prometheus.yml"
+PROMETHEUS_FULLSTACK_CONFIG = REPO_ROOT / "prometheus" / "prometheus.fullstack.yml"
 PROMETHEUS_ALERTS = REPO_ROOT / "prometheus" / "alerts.yml"
 GRAFANA_DATASOURCE = REPO_ROOT / "grafana" / "provisioning" / "datasources" / "prometheus.yaml"
 GRAFANA_DASHBOARDS_PROV = REPO_ROOT / "grafana" / "provisioning" / "dashboards" / "dashboards.yaml"
@@ -360,3 +362,39 @@ def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_dat
         assert (
             isinstance(annotations.get("description"), str) and annotations["description"].strip()
         )
+
+
+def test_monitoring_bridge_override_and_prometheus_drift(prometheus_data: dict) -> None:
+    """Verify optional monitoring bridge Compose override and full-stack Prometheus config."""
+    assert BRIDGE_COMPOSE_FILE.is_file(), f"Missing {BRIDGE_COMPOSE_FILE}"
+    assert PROMETHEUS_FULLSTACK_CONFIG.is_file(), f"Missing {PROMETHEUS_FULLSTACK_CONFIG}"
+
+    bridge_data = yaml.safe_load(BRIDGE_COMPOSE_FILE.read_text(encoding="utf-8"))
+    assert isinstance(bridge_data, dict)
+    services = bridge_data.get("services", {})
+    assert "devops-ai-network" in services["api"].get("networks", [])
+    assert "devops-ai-fullstack" in services["api"].get("networks", [])
+
+    prom_svc = services["prometheus"]
+    prom_volumes = [str(v) for v in prom_svc.get("volumes", [])]
+    assert "./prometheus/prometheus.fullstack.yml:/etc/prometheus/prometheus.yml:ro" in prom_volumes
+    assert prom_svc["depends_on"]["devops-ai"]["condition"] == "service_healthy"
+    assert prom_svc["depends_on"]["api"]["condition"] == "service_healthy"
+
+    # Standalone prometheus.yml must not include the API scrape target
+    standalone_jobs = {j["job_name"]: j for j in prometheus_data.get("scrape_configs", [])}
+    assert "devops-ai-api" not in standalone_jobs
+
+    fullstack_prom = yaml.safe_load(PROMETHEUS_FULLSTACK_CONFIG.read_text(encoding="utf-8"))
+    assert isinstance(fullstack_prom, dict)
+    assert fullstack_prom.get("global") == prometheus_data.get("global")
+    assert fullstack_prom.get("rule_files") == prometheus_data.get("rule_files")
+
+    fullstack_jobs = {j["job_name"]: j for j in fullstack_prom.get("scrape_configs", [])}
+    assert fullstack_jobs.get("devops-ai") == standalone_jobs.get("devops-ai")
+    assert fullstack_jobs.get("prometheus") == standalone_jobs.get("prometheus")
+
+    api_job = fullstack_jobs.get("devops-ai-api")
+    assert api_job is not None
+    assert api_job.get("metrics_path") == "/metrics"
+    assert api_job.get("static_configs", [{}])[0].get("targets") == ["api:8000"]
