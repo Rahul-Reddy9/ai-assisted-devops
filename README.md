@@ -1511,6 +1511,26 @@ Invoke-RestMethod http://127.0.0.1:3001/api/v1/health
 docker compose -f docker-compose.fullstack.yml stop
 ```
 
+### Optional Monitoring Bridge (Combined Observability + Full-Stack)
+
+Use `docker-compose.monitoring-bridge.yml` to let the Prometheus service scrape the FastAPI internal `/metrics` endpoint (`api:8000/metrics`) over `devops-ai-network` without modifying either standalone deployment:
+
+```bash
+# Combined startup (requires DASHBOARD_SESSION_SECRET >= 32 chars)
+docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml up -d
+
+# Combined shutdown (preserves named volumes)
+docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml down
+
+# Standalone deployments remain unchanged:
+docker compose -f docker-compose.yml up -d
+docker compose -f docker-compose.fullstack.yml up -d
+```
+
+- **Project name & container conflict:** The combined invocation resolves to project name `ai-assisted-devops-fullstack`. Because services use fixed `container_name` values, stop any running standalone observability or full-stack containers before starting the combined stack.
+- **Required secret:** `DASHBOARD_SESSION_SECRET` must be set to at least 32 characters for the `api` service.
+- **Optional scope:** The bridge is strictly optional and does not alter standalone `docker-compose.yml` or `docker-compose.fullstack.yml` behavior.
+
 ### Local Access URLs
 
 - **Dashboard UI:** `http://127.0.0.1:3001/` (`/ci-cd`, `/finops`, `/knowledge`, `/overview`)

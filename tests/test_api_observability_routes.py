@@ -975,3 +975,51 @@ def test_prefixed_static_parameterized_and_direct_route_templates_recorded(tmp_p
         == 0.0
     )
     assert "nonexistent-job-999" not in expo_text
+
+
+def test_internal_prometheus_metrics_endpoint_and_exclusion(tmp_path: Path) -> None:
+    """Verify internal GET /metrics exposition, security headers, and self-scrape exclusion."""
+    secret_value = "TestSecretKeyMustNeverLeakInMetrics12345"
+    settings = _dev_settings(tmp_path / "prom_ep", dashboard_session_secret=secret_value)
+    assert "/metrics" in settings.dashboard_metrics_excluded_routes
+    assert "/api/v1/health" in settings.dashboard_metrics_excluded_routes
+
+    app = create_app(settings)
+
+    @app.get("/_test/metrics-probe")
+    def _probe() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    with TestClient(app) as client:
+        r_probe = client.get("/_test/metrics-probe")
+        assert r_probe.status_code == 200
+
+        r_metrics_1 = client.get("/metrics")
+        assert r_metrics_1.status_code == 200
+        assert "text/plain" in r_metrics_1.headers["content-type"]
+        assert "version=0.0.4" in r_metrics_1.headers["content-type"]
+        assert "no-store" in r_metrics_1.headers.get("cache-control", "")
+        assert secret_value not in r_metrics_1.text
+        assert "# TYPE devops_ai_api_http_requests_total counter" in r_metrics_1.text
+
+        before_samples = parse_prometheus_exposition(r_metrics_1.text)
+        before_metrics_route = _metric_sample_sum(
+            before_samples, "devops_ai_api_http_requests_total", route="/metrics"
+        )
+        before_total = _metric_sample_sum(before_samples, "devops_ai_api_http_requests_total")
+
+        # Repeated scrapes must not increment request counters (recursion prevention)
+        r_metrics_2 = client.get("/metrics")
+        assert r_metrics_2.status_code == 200
+        r_metrics_3 = client.get("/metrics")
+        assert r_metrics_3.status_code == 200
+
+        after_samples = parse_prometheus_exposition(r_metrics_3.text)
+        assert (
+            _metric_sample_sum(after_samples, "devops_ai_api_http_requests_total", route="/metrics")
+            == before_metrics_route
+            == 0.0
+        )
+        assert (
+            _metric_sample_sum(after_samples, "devops_ai_api_http_requests_total") == before_total
+        )

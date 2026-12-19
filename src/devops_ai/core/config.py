@@ -613,6 +613,7 @@ class Settings(BaseSettings):
             "/api/v1/health/components",
             "/api/v1/metrics/summary",
             "/api/v1/metrics/timeseries",
+            "/metrics",
         ],
         description="Route templates excluded from API HTTP metrics to prevent self-monitoring skew",
     )

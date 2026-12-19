@@ -11,7 +11,7 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from devops_ai import __version__
@@ -53,6 +53,7 @@ from devops_ai.core.exceptions import (
 from devops_ai.core.logging import _scrub_secrets, get_logger
 from devops_ai.observability.metrics import (
     API_HTTP_ACTIVE_REQUESTS,
+    get_prometheus_exposition,
     record_api_http_request,
 )
 
@@ -66,6 +67,7 @@ _NO_STORE_PREFIXES = (
     "/api/v1/knowledge",
     "/api/v1/finops",
     "/api/v1/deployments",
+    "/metrics",
 )
 
 
@@ -493,6 +495,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             status_code=500,
             code="INTERNAL_SERVER_ERROR",
             message="Internal Server Error",
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics() -> Response:
+        """Expose internal Prometheus metrics for Docker-network scraping."""
+        return Response(
+            content=get_prometheus_exposition(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
         )
 
     app.include_router(v1_router)
