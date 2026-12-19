@@ -1,0 +1,35 @@
+# Copyright 2026 Rahul Reddy
+# Licensed under the Apache License, Version 2.0
+# Prometheus Alerting Rules for DevOps AI Observability Stack
+
+groups:
+  - name: devops_ai_availability
+    rules:
+      - alert: DevOpsAITargetDown
+        expr: up{job="devops-ai"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DevOps AI metrics target is down"
+          description: "Prometheus cannot scrape job devops-ai ({{ $labels.instance }}) for more than 1 minute."
+
+      - alert: PrometheusTargetDown
+        expr: up{job="prometheus"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus self-scrape target is down"
+          description: "Prometheus self-scrape for job prometheus ({{ $labels.instance }}) has been failing for more than 2 minutes."
+
+  - name: devops_ai_host_saturation
+    rules:
+      - alert: DevOpsAIHighSystemCPU
+        expr: avg_over_time(devops_ai_system_cpu_usage_percent[5m]) > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High host/VM system CPU utilization on DevOps AI"
+          description: "Host/VM-level system CPU utilization (psutil.cpu_percent via devops_ai_system_cpu_usage_percent, not per-container cAdvisor CPU) averaged above 85% over 5 minutes (current value: {{ $value }}%)."

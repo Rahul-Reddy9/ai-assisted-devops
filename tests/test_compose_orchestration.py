@@ -10,6 +10,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 PROMETHEUS_CONFIG = REPO_ROOT / "prometheus" / "prometheus.yml"
+PROMETHEUS_ALERTS = REPO_ROOT / "prometheus" / "alerts.yml"
 GRAFANA_DATASOURCE = REPO_ROOT / "grafana" / "provisioning" / "datasources" / "prometheus.yaml"
 GRAFANA_DASHBOARDS_PROV = REPO_ROOT / "grafana" / "provisioning" / "dashboards" / "dashboards.yaml"
 GRAFANA_DASHBOARD_JSON = REPO_ROOT / "grafana" / "dashboards" / "devops_ai_overview.json"
@@ -316,3 +317,46 @@ def test_compose_resource_limits_and_log_rotation(compose_data: dict):
         set(fullstack_data.get("volumes", {}).keys())
     )
     assert "devops-ai-fullstack" in fullstack_data.get("networks", {})
+
+
+def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_data: dict) -> None:
+    """Verify Prometheus alerting rules, rule_files wiring, and Compose read-only mount."""
+    assert PROMETHEUS_ALERTS.is_file(), f"prometheus/alerts.yml not found at {PROMETHEUS_ALERTS}"
+    alerts_data = yaml.safe_load(PROMETHEUS_ALERTS.read_text(encoding="utf-8"))
+    assert isinstance(alerts_data, dict), "prometheus/alerts.yml must parse to a dictionary"
+
+    assert "/etc/prometheus/alerts.yml" in prometheus_data.get("rule_files", [])
+
+    prom_volumes = [str(v) for v in compose_data["services"]["prometheus"].get("volumes", [])]
+    assert "./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" in prom_volumes
+
+    groups = alerts_data.get("groups", [])
+    assert isinstance(groups, list) and len(groups) >= 1
+
+    rules_by_name: dict[str, dict] = {}
+    for group in groups:
+        assert isinstance(group.get("name"), str) and group["name"]
+        for rule in group.get("rules", []):
+            alert_name = rule.get("alert")
+            assert isinstance(alert_name, str) and alert_name
+            rules_by_name[alert_name] = rule
+
+    expected_rules = {
+        "DevOpsAITargetDown": ("critical", "1m", 'up{job="devops-ai"}'),
+        "PrometheusTargetDown": ("warning", "2m", 'up{job="prometheus"}'),
+        "DevOpsAIHighSystemCPU": ("warning", "5m", "devops_ai_system_cpu_usage_percent"),
+    }
+    assert set(rules_by_name.keys()) == set(expected_rules.keys())
+    # API 5xx alert remains deferred until fullstack api shares PROMETHEUS_MULTIPROC_DIR/scrape path.
+    assert "DevOpsAIAPIHigh5xxRate" not in rules_by_name
+
+    for alert_name, (severity, duration, metric_fragment) in expected_rules.items():
+        rule = rules_by_name[alert_name]
+        assert rule.get("for") == duration
+        assert rule.get("labels", {}).get("severity") == severity
+        assert metric_fragment in str(rule.get("expr", ""))
+        annotations = rule.get("annotations", {})
+        assert isinstance(annotations.get("summary"), str) and annotations["summary"].strip()
+        assert (
+            isinstance(annotations.get("description"), str) and annotations["description"].strip()
+        )
