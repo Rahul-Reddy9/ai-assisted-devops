@@ -251,10 +251,25 @@ def resolve_signing_key(settings: Settings) -> bytes:
     explicit = settings.dashboard_session_secret
     if explicit is not None:
         raw_secret = explicit.get_secret_value()
-        if len(raw_secret.strip()) < 32:
+        stripped = raw_secret.strip()
+        if len(stripped) < 32:
             raise ConfigurationError(
                 "DASHBOARD_SESSION_SECRET must be at least 32 non-whitespace characters."
             )
+        if settings.app_env == "production":
+            normalized = re.sub(r"[-_\s]+", "_", stripped.lower())
+            placeholder_markers = (
+                "replace_with",
+                "your_secret",
+                "change_me",
+                "changeme",
+                "example_secret",
+                "placeholder",
+            )
+            if any(marker in normalized for marker in placeholder_markers):
+                raise ConfigurationError(
+                    "DASHBOARD_SESSION_SECRET must not use a placeholder or default value in production."
+                )
         return hashlib.sha256(raw_secret.encode("utf-8")).digest()
 
     if settings.app_env == "production":

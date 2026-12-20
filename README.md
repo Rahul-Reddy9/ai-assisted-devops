@@ -1542,16 +1542,18 @@ docker compose -f docker-compose.fullstack.yml up -d
 
 | Variable | Purpose | Required | Default / Safe Example | Production Notes |
 |---|---|---|---|---|
-| `DASHBOARD_SESSION_SECRET` | HMAC session signing key (>= 32 chars) | Yes (`APP_ENV=production`) | None (set in shell/`.env`) | Use a cryptographically random secret; never commit |
-| `DASHBOARD_COOKIE_SECURE` | Session cookie `Secure` flag | No | `false` in `docker-compose.fullstack.yml` | Set `true` behind HTTPS/TLS termination |
-| `API_CORS_ORIGINS` | Trusted CORS & CSRF `Origin` allowlist | No | `["http://127.0.0.1:3001","http://localhost:3001"]` | Restrict to your exact HTTPS origin(s) |
+| `DASHBOARD_SESSION_SECRET` | HMAC session signing key (>= 32 non-placeholder chars) | Yes (`APP_ENV=production`) | None (set in shell/`.env`) | Generate randomly (`openssl rand -hex 32`); never commit |
+| `DASHBOARD_COOKIE_SECURE` | Session cookie `Secure` flag | No | `false` in `docker-compose.fullstack.yml` | Set `true` behind HTTPS/TLS (required when HTTPS origins are configured) |
+| `API_CORS_ORIGINS` | Trusted CORS & CSRF `Origin` allowlist | Yes (`APP_ENV=production`) | `["http://127.0.0.1:3001","http://localhost:3001"]` | Restrict to exact HTTPS origin(s); `*` wildcard is rejected |
+| `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` | Grafana admin login (`docker-compose.yml`) | Yes (`docker-compose.yml`) | None (no `admin/admin` fallback) | Use unique non-default credentials; never commit |
 | `GITHUB_REPOSITORY` | `owner/repo` for `/api/v1/deployments/*` | No | `""` (falls back to local metadata) | Read-only integration |
 | `GITHUB_TOKEN` | GitHub PAT for higher API rate limits | No | `""` | Use minimal read-only scope; never log or bake into images |
 | `API_BIND_IP` / `FRONTEND_BIND_IP` | Host loopback bind IP | No | `127.0.0.1` | Keep `127.0.0.1` unless behind a reverse proxy |
 
 ### Security & Known Limitations
 
-- **Cookies & CSRF:** Unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) require both a valid `Origin` matching `API_CORS_ORIGINS` and `X-CSRF-Token`. Sensitive API routes return `Cache-Control: no-store`.
+- **Secrets & Rotation:** Copy [`.env.example`](.env.example) to `.env` for local setup and **never commit `.env` or real credentials**. Rotate `DASHBOARD_SESSION_SECRET` (which invalidates active sessions), `GRAFANA_ADMIN_PASSWORD`, and any `GITHUB_TOKEN`/`GOOGLE_API_KEY` periodically or immediately after suspected exposure.
+- **Cookies & CSRF:** Unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) require both a valid `Origin` matching `API_CORS_ORIGINS` and `X-CSRF-Token`. Sensitive API routes and `/metrics` return `Cache-Control: no-store`.
 - **RBAC:** `/api/v1/deployments/*` endpoints are strictly read-only (`GET`) and require `deployments:read`. FinOps mutations require `operator` or `admin` permissions.
 - **Verification scope:** Live container runtime integration was verified at the HTTP/API/Nginx-proxy level (unauthenticated `401`, invalid session `401`, viewer/operator/admin RBAC, CSRF/Origin `403`, and all `/api/v1/deployments/*` `200` responses) alongside Vitest/Testing Library DOM tests; automated Playwright Chromium E2E tests (`frontend/e2e/`) and live HTTP/security-header smoke checks (`scripts/smoke_fullstack.py`) are integrated into CI (`docker-validation` job) against the full Nginx + `api-runtime` Compose stack.
 

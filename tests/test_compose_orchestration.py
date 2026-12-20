@@ -441,6 +441,36 @@ def test_prometheus_alert_lifecycle_unit_test_file() -> None:
     }.issubset(tested_alerts)
 
 
+def test_grafana_requires_non_default_credentials_and_env_example(compose_data: dict) -> None:
+    """Verify Grafana has no admin/admin fallback and .env.example documents placeholders."""
+    grafana_env = compose_data["services"]["grafana"].get("environment", [])
+    joined = "\n".join(str(item) for item in grafana_env)
+    assert ":-admin" not in joined
+    assert "GRAFANA_ADMIN_USER:?" in joined
+    assert "GRAFANA_ADMIN_PASSWORD:?" in joined
+
+    devops_ai_env = "\n".join(
+        str(item) for item in compose_data["services"]["devops-ai"].get("environment", [])
+    )
+    assert "GRAFANA_ADMIN_USER:?" in devops_ai_env
+    assert "GRAFANA_ADMIN_PASSWORD:?" in devops_ai_env
+
+    env_example = REPO_ROOT / ".env.example"
+    assert env_example.is_file(), f"Missing {env_example}"
+    content = env_example.read_text(encoding="utf-8")
+    for required_var in (
+        "GRAFANA_ADMIN_USER=REPLACE_WITH_",
+        "GRAFANA_ADMIN_PASSWORD=REPLACE_WITH_",
+        "DASHBOARD_SESSION_SECRET=REPLACE_WITH_",
+        "DASHBOARD_COOKIE_SECURE=",
+        "API_CORS_ORIGINS=",
+        "API_BIND_IP=127.0.0.1",
+        "GRAFANA_BIND_IP=127.0.0.1",
+    ):
+        assert required_var in content, f"Missing {required_var} in .env.example"
+    assert "AIzaSy" not in content
+
+
 def test_alertmanager_integration_and_safe_config(
     compose_data: dict, prometheus_data: dict
 ) -> None:

@@ -21,6 +21,8 @@ services:
       - METRICS_PROBE_INTERVAL_SECONDS=${METRICS_PROBE_INTERVAL_SECONDS:-30.0}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - OLLAMA_HOST=${OLLAMA_HOST:-http://host.docker.internal:11434}
+      - GRAFANA_ADMIN_USER=${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER must be set (non-default admin username)}
+      - GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set (strong non-default password)}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -87,8 +89,8 @@ services:
     ports:
       - "${GRAFANA_BIND_IP:-127.0.0.1}:3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER must be set (non-default admin username)}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set (strong non-default password)}
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
