@@ -13,6 +13,7 @@ BRIDGE_COMPOSE_FILE = REPO_ROOT / "docker-compose.monitoring-bridge.yml"
 PROMETHEUS_CONFIG = REPO_ROOT / "prometheus" / "prometheus.yml"
 PROMETHEUS_FULLSTACK_CONFIG = REPO_ROOT / "prometheus" / "prometheus.fullstack.yml"
 PROMETHEUS_ALERTS = REPO_ROOT / "prometheus" / "alerts.yml"
+PROMETHEUS_ALERTS_TEST = REPO_ROOT / "prometheus" / "alerts.test.yml"
 GRAFANA_DATASOURCE = REPO_ROOT / "grafana" / "provisioning" / "datasources" / "prometheus.yaml"
 GRAFANA_DASHBOARDS_PROV = REPO_ROOT / "grafana" / "provisioning" / "dashboards" / "dashboards.yaml"
 GRAFANA_DASHBOARD_JSON = REPO_ROOT / "grafana" / "dashboards" / "devops_ai_overview.json"
@@ -412,3 +413,22 @@ def test_monitoring_bridge_override_and_prometheus_drift(prometheus_data: dict) 
     assert api_job is not None
     assert api_job.get("metrics_path") == "/metrics"
     assert api_job.get("static_configs", [{}])[0].get("targets") == ["api:8000"]
+
+
+def test_prometheus_alert_lifecycle_unit_test_file() -> None:
+    """Verify prometheus/alerts.test.yml exists, parses, and references alerts.yml."""
+    assert PROMETHEUS_ALERTS_TEST.is_file(), f"Missing {PROMETHEUS_ALERTS_TEST}"
+    data = yaml.safe_load(PROMETHEUS_ALERTS_TEST.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    assert "alerts.yml" in data.get("rule_files", [])
+    tests = data.get("tests", [])
+    assert isinstance(tests, list) and len(tests) >= 4
+    tested_alerts = {
+        case["alertname"] for test_group in tests for case in test_group.get("alert_rule_test", [])
+    }
+    assert {
+        "DevOpsAIAPIHigh5xxRate",
+        "DevOpsAITargetDown",
+        "PrometheusTargetDown",
+        "DevOpsAIHighSystemCPU",
+    }.issubset(tested_alerts)
