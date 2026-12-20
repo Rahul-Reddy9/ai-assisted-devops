@@ -14,6 +14,7 @@ PROMETHEUS_CONFIG = REPO_ROOT / "prometheus" / "prometheus.yml"
 PROMETHEUS_FULLSTACK_CONFIG = REPO_ROOT / "prometheus" / "prometheus.fullstack.yml"
 PROMETHEUS_ALERTS = REPO_ROOT / "prometheus" / "alerts.yml"
 PROMETHEUS_ALERTS_TEST = REPO_ROOT / "prometheus" / "alerts.test.yml"
+ALERTMANAGER_CONFIG = REPO_ROOT / "alertmanager" / "alertmanager.yml"
 GRAFANA_DATASOURCE = REPO_ROOT / "grafana" / "provisioning" / "datasources" / "prometheus.yaml"
 GRAFANA_DASHBOARDS_PROV = REPO_ROOT / "grafana" / "provisioning" / "dashboards" / "dashboards.yaml"
 GRAFANA_DASHBOARD_JSON = REPO_ROOT / "grafana" / "dashboards" / "devops_ai_overview.json"
@@ -285,6 +286,7 @@ def test_compose_resource_limits_and_log_rotation(compose_data: dict):
         "devops-ai": ("1.0", "512m", "128m", "9090"),
         "prometheus": ("1.0", "512m", "128m", "9091"),
         "grafana": ("1.0", "512m", "128m", "3000"),
+        "alertmanager": ("0.25", "128m", "32m", None),
     }
     expected_fullstack = {
         "api": ("1.0", "1024m", "256m", "8000"),
@@ -305,7 +307,10 @@ def test_compose_resource_limits_and_log_rotation(compose_data: dict):
             assert svc.get("mem_reservation") == mem_res
             assert svc.get("restart") == "unless-stopped"
             assert "healthcheck" in svc
-            assert any("127.0.0.1" in str(p) and port in str(p) for p in svc.get("ports", []))
+            if port is not None:
+                assert any("127.0.0.1" in str(p) and port in str(p) for p in svc.get("ports", []))
+            else:
+                assert "ports" not in svc
 
             logging_cfg = svc.get("logging", {})
             assert logging_cfg.get("driver") == "json-file"
@@ -432,3 +437,71 @@ def test_prometheus_alert_lifecycle_unit_test_file() -> None:
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
     }.issubset(tested_alerts)
+
+
+def test_alertmanager_integration_and_safe_config(
+    compose_data: dict, prometheus_data: dict
+) -> None:
+    """Verify internal-only Alertmanager Compose wiring and Prometheus targets."""
+    assert ALERTMANAGER_CONFIG.is_file(), f"Missing {ALERTMANAGER_CONFIG}"
+    am_cfg = yaml.safe_load(ALERTMANAGER_CONFIG.read_text(encoding="utf-8"))
+    assert isinstance(am_cfg, dict)
+
+    assert am_cfg.get("global", {}).get("resolve_timeout") == "5m"
+    route = am_cfg.get("route", {})
+    assert route.get("receiver") == "internal-null"
+    assert {"alertname", "job"}.issubset(set(route.get("group_by", [])))
+    assert route.get("group_wait") == "30s"
+    assert route.get("group_interval") == "5m"
+    assert route.get("repeat_interval") == "4h"
+
+    sub_receivers = {r.get("receiver") for r in route.get("routes", [])}
+    assert {"internal-critical", "internal-warning"}.issubset(sub_receivers)
+
+    inhibit_rules = am_cfg.get("inhibit_rules", [])
+    assert len(inhibit_rules) >= 1
+    assert any(
+        'alertname = "DevOpsAITargetDown"' in rule.get("source_matchers", [])
+        and 'alertname = "DevOpsAIHighSystemCPU"' in rule.get("target_matchers", [])
+        for rule in inhibit_rules
+    )
+
+    external_keys = {
+        "webhook_configs",
+        "email_configs",
+        "slack_configs",
+        "pagerduty_configs",
+        "opsgenie_configs",
+        "victorops_configs",
+        "wechat_configs",
+        "telegram_configs",
+        "discord_configs",
+        "msteams_configs",
+        "msteamsv2_configs",
+    }
+    receivers = am_cfg.get("receivers", [])
+    assert len(receivers) >= 3
+    for receiver in receivers:
+        assert not (set(receiver.keys()) & external_keys), (
+            f"External notifier configured in {receiver.get('name')}"
+        )
+
+    services = compose_data.get("services", {})
+    am_svc = services.get("alertmanager", {})
+    assert am_svc.get("image") == "prom/alertmanager:v0.27.0"
+    assert "devops-ai-network" in am_svc.get("networks", [])
+    am_volumes = [str(v) for v in am_svc.get("volumes", [])]
+    assert "./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" in am_volumes
+    assert "alertmanager_data:/alertmanager" in am_volumes
+    assert "alertmanager_data" in compose_data.get("volumes", {})
+    assert services["prometheus"]["depends_on"]["alertmanager"]["condition"] == "service_healthy"
+
+    fullstack_prom = yaml.safe_load(PROMETHEUS_FULLSTACK_CONFIG.read_text(encoding="utf-8"))
+    for prom_cfg in (prometheus_data, fullstack_prom):
+        am_targets = [
+            t
+            for entry in prom_cfg.get("alerting", {}).get("alertmanagers", [])
+            for sc in entry.get("static_configs", [])
+            for t in sc.get("targets", [])
+        ]
+        assert "alertmanager:9093" in am_targets
