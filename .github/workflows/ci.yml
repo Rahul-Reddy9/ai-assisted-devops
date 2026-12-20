@@ -194,6 +194,8 @@ jobs:
       COMPOSE_PROJECT_NAME: ai-assisted-devops-ci-${{ github.run_id }}-${{ github.run_attempt }}
       DASHBOARD_SESSION_SECRET: ci-e2e-session-secret-0123456789abcdef0123456789abcdef
       DASHBOARD_COOKIE_SECURE: "false"
+      GRAFANA_ADMIN_USER: ci-grafana-admin
+      GRAFANA_ADMIN_PASSWORD: ci-grafana-e2e-pass-0123456789ab
       API_CORS_ORIGINS: '["http://127.0.0.1:3001","http://localhost:3001"]'
       E2E_BASE_URL: http://127.0.0.1:3001
     steps:

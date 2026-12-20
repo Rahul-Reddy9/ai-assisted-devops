@@ -227,3 +227,131 @@ def test_cli_api_serve_uses_loopback_and_single_worker_and_rejects_bad_username(
         assert "Username must be 3-64 characters" in bad_user_res.stdout
     finally:
         clear_settings_cache()
+
+
+def test_production_secret_cookie_and_cors_hardening(tmp_path) -> None:
+    """Verify production secret, Grafana credential, cookie-transport, and CORS hardening."""
+    import secrets
+    import pytest
+    import yaml
+    from pathlib import Path
+    from pydantic import SecretStr, ValidationError
+    from devops_ai.api.security import resolve_signing_key
+    from devops_ai.core.config import Settings, validate_grafana_credentials
+    from devops_ai.core.exceptions import ConfigurationError
+
+    # 1. Session secret validation
+    for bad_secret in (
+        None,
+        SecretStr(""),
+        SecretStr(" " * 40),
+        SecretStr("short-key"),
+        SecretStr("REPLACE_WITH_AT_LEAST_32_CHAR_RANDOM_SECRET"),
+        SecretStr("replace-with-a-real-32-char-secret-value"),
+        SecretStr("  RePlAcE-WiTh-SeCrEt-Key-0123456789ab  "),
+        SecretStr("change_me_to_a_secure_random_value_12345"),
+        SecretStr("change-me-to-a-secure-random-value-12345"),
+        SecretStr("your_secret_value_that_is_32_chars_long1"),
+        SecretStr("example_secret_key_for_production_123456"),
+        SecretStr("placeholder_session_key_32_chars_minimum"),
+    ):
+        with pytest.raises(ConfigurationError) as exc_info:
+            resolve_signing_key(Settings(app_env="production", dashboard_session_secret=bad_secret))
+        if bad_secret is not None and bad_secret.get_secret_value().strip():
+            assert bad_secret.get_secret_value().strip() not in str(exc_info.value)
+
+    valid_secret = secrets.token_hex(32)
+    assert (
+        len(
+            resolve_signing_key(
+                Settings(app_env="production", dashboard_session_secret=SecretStr(valid_secret))
+            )
+        )
+        == 32
+    )
+
+    # 2. Grafana credential preflight validation
+    for bad_user, bad_pw in (
+        (None, "StrongGrafanaPass!123"),
+        ("", "StrongGrafanaPass!123"),
+        ("admin", "StrongGrafanaPass!123"),
+        ("ops_admin", None),
+        ("ops_admin", ""),
+        ("ops_admin", "admin"),
+        ("ops_admin", "shortpw"),
+        ("ops_admin", "REPLACE_WITH_STRONG_GRAFANA_PASSWORD"),
+        ("ops_admin", "change-me-grafana-password"),
+    ):
+        with pytest.raises(ValueError) as gf_exc:
+            validate_grafana_credentials(bad_user, bad_pw)
+        if bad_pw and len(bad_pw) >= 8:
+            assert bad_pw not in str(gf_exc.value)
+
+    validate_grafana_credentials("ops_monitoring", "Str0ng!GrafanaPass#987")
+    ci_yml = yaml.safe_load(
+        (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    ci_env = ci_yml["jobs"]["docker-validation"]["env"]
+    validate_grafana_credentials(ci_env["GRAFANA_ADMIN_USER"], ci_env["GRAFANA_ADMIN_PASSWORD"])
+
+    # 2b. Verify Settings model_validator enforces Grafana rules in production
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            grafana_admin_user="admin",
+            grafana_admin_password=SecretStr("Str0ng!GrafanaPass#987"),
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            grafana_admin_user="ops_monitoring",
+            grafana_admin_password=SecretStr("admin"),
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            grafana_admin_user="ops_monitoring",
+            grafana_admin_password=None,
+        )
+    ci_prod_settings = Settings(
+        app_env="production",
+        grafana_admin_user=ci_env["GRAFANA_ADMIN_USER"],
+        grafana_admin_password=SecretStr(ci_env["GRAFANA_ADMIN_PASSWORD"]),
+    )
+    assert ci_prod_settings.grafana_admin_user == ci_env["GRAFANA_ADMIN_USER"]
+
+    # 3. Cookie and CORS validation
+    for bad_origins in (
+        ["*"],
+        ["https://*.example.com"],
+        [],
+        ["not-a-valid-url"],
+        ["ftp://devops.example.com"],
+        ["https://devops.example.com/app"],
+    ):
+        with pytest.raises(ValidationError):
+            Settings(app_env="production", api_cors_origins=bad_origins)
+
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            api_cors_origins=["https://devops.example.com"],
+            dashboard_cookie_secure=False,
+        )
+
+    prod_https = Settings(
+        app_env="production",
+        api_cors_origins=["https://devops.example.com/"],
+        dashboard_cookie_secure=True,
+    )
+    assert prod_https.api_cors_origins == ["https://devops.example.com"]
+
+    dev_settings = Settings(
+        app_env="development",
+        dashboard_db_path=str(tmp_path / "dev.db"),
+        dashboard_cookie_secure=False,
+        api_cors_origins=["http://127.0.0.1:3001"],
+    )
+    assert len(resolve_signing_key(dev_settings)) == 32

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import List, Literal, Optional
 import urllib.parse
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -510,6 +510,14 @@ class Settings(BaseSettings):
         default=None,
         description="Explicit Secure flag override for session cookie (defaults to True in production)",
     )
+    grafana_admin_user: Optional[str] = Field(
+        default=None,
+        description="Optional Grafana admin username for preflight credential validation",
+    )
+    grafana_admin_password: Optional[SecretStr] = Field(
+        default=None,
+        description="Optional Grafana admin password for preflight credential validation",
+    )
     dashboard_login_rate_limit_attempts: int = Field(
         default=5,
         ge=1,
@@ -692,8 +700,39 @@ class Settings(BaseSettings):
         cleaned: List[str] = []
         for origin in origins:
             if origin and origin.strip():
-                cleaned.append(validate_http_url(origin, label="CORS origin"))
+                stripped = origin.strip()
+                if "*" in stripped:
+                    raise ValueError("Wildcards are not allowed in api_cors_origins.")
+                validated = validate_http_url(stripped, label="CORS origin")
+                parsed = urllib.parse.urlsplit(validated)
+                if parsed.username or parsed.password:
+                    raise ValueError("Credentials must not be embedded in api_cors_origins.")
+                if (parsed.path and parsed.path != "/") or parsed.query or parsed.fragment:
+                    raise ValueError("CORS origin must not include a path, query, or fragment.")
+                cleaned.append(validated.rstrip("/"))
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_production_security_settings(self) -> "Settings":
+        """Enforce safe CORS, cookie transport, and Grafana credentials in production mode."""
+        if self.app_env == "production":
+            if not self.api_cors_origins:
+                raise ValueError("API_CORS_ORIGINS must not be empty when APP_ENV=production.")
+            has_https_origin = any(
+                origin.lower().startswith("https://") for origin in self.api_cors_origins
+            )
+            if has_https_origin and self.dashboard_cookie_secure is False:
+                raise ValueError(
+                    "DASHBOARD_COOKIE_SECURE cannot be false when HTTPS API_CORS_ORIGINS are configured in production."
+                )
+            if self.grafana_admin_user is not None or self.grafana_admin_password is not None:
+                validate_grafana_credentials(
+                    self.grafana_admin_user,
+                    self.grafana_admin_password.get_secret_value()
+                    if self.grafana_admin_password is not None
+                    else None,
+                )
+        return self
 
     @field_validator("github_repository")
     @classmethod
@@ -704,6 +743,39 @@ class Settings(BaseSettings):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
             raise ValueError(f"github_repository must be formatted as 'owner/repo', got: {slug!r}")
         return slug
+
+
+def validate_grafana_credentials(
+    username: Optional[str],
+    password: Optional[str],
+) -> None:
+    """Reject missing, default, placeholder, or weak Grafana admin credentials without echoing secrets."""
+    placeholder_markers = (
+        "replace_with",
+        "your_grafana",
+        "change_me",
+        "changeme",
+        "placeholder",
+    )
+    if username is None or not username.strip():
+        raise ValueError("GRAFANA_ADMIN_USER must be set and non-empty.")
+    norm_user = re.sub(r"[-_\s]+", "_", username.strip().lower())
+    if norm_user == "admin" or any(m in norm_user for m in placeholder_markers):
+        raise ValueError("GRAFANA_ADMIN_USER must not use 'admin' or a placeholder value.")
+
+    if password is None or not password.strip():
+        raise ValueError("GRAFANA_ADMIN_PASSWORD must be set and non-empty.")
+    stripped_pw = password.strip()
+    norm_pw = re.sub(r"[-_\s]+", "_", stripped_pw.lower())
+    weak_passwords = {"admin", "password", "grafana", "123456", "12345678", "changeme"}
+    if (
+        len(stripped_pw) < 12
+        or norm_pw in weak_passwords
+        or any(m in norm_pw for m in placeholder_markers)
+    ):
+        raise ValueError(
+            "GRAFANA_ADMIN_PASSWORD must be at least 12 characters and not a default, weak, or placeholder value."
+        )
 
 
 @lru_cache()
