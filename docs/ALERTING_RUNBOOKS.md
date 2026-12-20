@@ -104,6 +104,27 @@
 
 ---
 
+### 2.5 `DevOpsAIAPITargetDown`
+- **Meaning:** Prometheus cannot scrape the FastAPI `/metrics` endpoint (`api:8000/metrics`) in combined monitoring mode (`docker-compose.monitoring-bridge.yml`).
+- **Severity & Trigger:** `critical` — `up{job="devops-ai-api"} == 0` for `1m`.
+- **Likely Causes:** `devops-ai-api` container stopped, crashed, failed startup healthcheck, or `devops-ai-network` DNS/bridge connectivity issue.
+- **Initial Diagnostics:**
+  ```powershell
+  docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml ps
+  docker logs --tail 50 devops-ai-api
+  ```
+  - Prometheus query: `up{job="devops-ai-api"}`
+  - Grafana: **DevOps AI — API & Alerting** → *API Target (Bridge)* stat panel.
+- **Safe Recovery:** Restart the `api` service without removing volumes:
+  ```powershell
+  docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml restart api
+  ```
+- **Resolution Criteria:** `up{job="devops-ai-api"} == 1` across subsequent `15s` scrapes and `/api/v1/health` returns HTTP 200.
+- **Escalation:** Escalate immediately if `devops-ai-api` enters a crash loop or fails `DASHBOARD_SESSION_SECRET` / SQLite startup checks.
+- **False-Positive Considerations:** In standalone mode (`docker-compose.yml` only), `devops-ai-api` is not a configured scrape job, so `up{job="devops-ai-api"}` produces no time series and this alert never fires falsely.
+
+---
+
 ## 3. Operational Procedures
 
 ### Inspecting Active Alerts, Targets & Alertmanager

@@ -38,6 +38,7 @@ def test_prometheus_rules_align_with_alertmanager_routing_and_inhibition() -> No
     }
     assert set(rules.keys()) == {
         "DevOpsAITargetDown",
+        "DevOpsAIAPITargetDown",
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
         "DevOpsAIAPIHigh5xxRate",
@@ -108,6 +109,7 @@ def test_lifecycle_unit_tests_cover_all_transitions() -> None:
 
     expected = {
         "DevOpsAITargetDown",
+        "DevOpsAIAPITargetDown",
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
         "DevOpsAIAPIHigh5xxRate",

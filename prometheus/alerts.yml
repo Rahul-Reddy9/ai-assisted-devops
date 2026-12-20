@@ -14,6 +14,15 @@ groups:
           summary: "DevOps AI metrics target is down"
           description: "Prometheus cannot scrape job devops-ai ({{ $labels.instance }}) for more than 1 minute."
 
+      - alert: DevOpsAIAPITargetDown
+        expr: up{job="devops-ai-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DevOps AI FastAPI target is down"
+          description: "Prometheus cannot scrape job devops-ai-api ({{ $labels.instance }}) for more than 1 minute."
+
       - alert: PrometheusTargetDown
         expr: up{job="prometheus"} == 0
         for: 2m
