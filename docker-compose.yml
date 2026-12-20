@@ -61,6 +61,8 @@ services:
     depends_on:
       devops-ai:
         condition: service_healthy
+      alertmanager:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9090/-/healthy || exit 1"]
       interval: 30s
@@ -114,6 +116,33 @@ services:
     networks:
       - devops-ai-network
 
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: devops-ai-alertmanager
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9093/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    cpus: "0.25"
+    mem_limit: 128m
+    mem_reservation: 32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - devops-ai-network
+
 networks:
   devops-ai-network:
     driver: bridge
@@ -123,3 +152,4 @@ volumes:
   devops_ai_incidents:
   prometheus_data:
   grafana_data:
+  alertmanager_data:
