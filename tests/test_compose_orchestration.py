@@ -351,6 +351,7 @@ def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_dat
 
     expected_rules = {
         "DevOpsAITargetDown": ("critical", "1m", 'up{job="devops-ai"}'),
+        "DevOpsAIAPITargetDown": ("critical", "1m", 'up{job="devops-ai-api"}'),
         "PrometheusTargetDown": ("warning", "2m", 'up{job="prometheus"}'),
         "DevOpsAIHighSystemCPU": ("warning", "5m", "devops_ai_system_cpu_usage_percent"),
         "DevOpsAIAPIHigh5xxRate": ("critical", "5m", "devops_ai_api_http_requests_total"),
@@ -434,6 +435,7 @@ def test_prometheus_alert_lifecycle_unit_test_file() -> None:
     assert {
         "DevOpsAIAPIHigh5xxRate",
         "DevOpsAITargetDown",
+        "DevOpsAIAPITargetDown",
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
     }.issubset(tested_alerts)

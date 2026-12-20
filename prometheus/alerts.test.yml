@@ -144,3 +144,41 @@ tests:
       - eval_time: 15m
         alertname: DevOpsAIHighSystemCPU
         exp_alerts: []
+
+  # 8. DevOpsAIAPITargetDown — Combined mode target down (for: 1m) -> FIRING -> RESOLVED
+  - interval: 1m
+    input_series:
+      - series: 'up{job="devops-ai-api",instance="api:8000"}'
+        values: '1 0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DevOpsAIAPITargetDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: DevOpsAIAPITargetDown
+        exp_alerts:
+          - exp_labels:
+              job: devops-ai-api
+              instance: api:8000
+              severity: critical
+            exp_annotations:
+              summary: "DevOps AI FastAPI target is down"
+              description: "Prometheus cannot scrape job devops-ai-api (api:8000) for more than 1 minute."
+      - eval_time: 3m
+        alertname: DevOpsAIAPITargetDown
+        exp_alerts: []
+
+  # 9. DevOpsAIAPITargetDown — Standalone mode (no devops-ai-api series) never false-alerts
+  - interval: 1m
+    input_series:
+      - series: 'up{job="devops-ai",instance="devops-ai:9090"}'
+        values: '1x6'
+      - series: 'up{job="prometheus",instance="localhost:9090"}'
+        values: '1x6'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DevOpsAIAPITargetDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAIAPITargetDown
+        exp_alerts: []
