@@ -1,0 +1,146 @@
+# Copyright 2026 Rahul Reddy
+# Licensed under the Apache License, Version 2.0
+# Deterministic Prometheus Alert Lifecycle Unit Tests (promtool test rules)
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. DevOpsAIAPIHigh5xxRate — Normal traffic (0% 5xx, >= 10 requests) remains inactive
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/health",status_class="2xx"}'
+        values: '0+10x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+
+  # 2. DevOpsAIAPIHigh5xxRate — Low 5xx ratio (< 5%, >= 10 requests) remains inactive
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/deployments",status_class="2xx"}'
+        values: '0+100x10'
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/deployments",status_class="5xx"}'
+        values: '0+1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+
+  # 3. DevOpsAIAPIHigh5xxRate — High 5xx ratio (> 5%) but < 10 requests in 5m stays inactive
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/finops/summary",status_class="2xx"}'
+        values: '0+0x10'
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/finops/summary",status_class="5xx"}'
+        values: '0+1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+
+  # 4. DevOpsAIAPIHigh5xxRate — High 5xx ratio (> 5%) with >= 10 requests: PENDING -> FIRING (for: 5m) -> RESOLVED
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/knowledge/query",status_class="2xx"}'
+        values: '0+10x16'
+      - series: 'devops_ai_api_http_requests_total{method="GET",route="/api/v1/knowledge/query",status_class="5xx"}'
+        values: '0+2x6 12+0x10'
+    alert_rule_test:
+      # Expression becomes true at 1m (samples at 0m and 1m); still PENDING at 5m (< 5m pending)
+      - eval_time: 5m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+      # Transitions to FIRING at 6m (5m after 1m)
+      - eval_time: 6m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "High FastAPI HTTP 5xx error rate"
+              description: "Sustained FastAPI HTTP 5xx server-error rate exceeded 5% over the last 5 minutes with at least 10 total requests (current ratio: 0.16666666666666666)."
+      # Resolves once the 5m window contains only flat 5xx counts
+      - eval_time: 12m
+        alertname: DevOpsAIAPIHigh5xxRate
+        exp_alerts: []
+
+  # 5. DevOpsAITargetDown — Target down (for: 1m) -> FIRING -> RESOLVED
+  - interval: 1m
+    input_series:
+      - series: 'up{job="devops-ai",instance="devops-ai:9090"}'
+        values: '1 0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DevOpsAITargetDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: DevOpsAITargetDown
+        exp_alerts:
+          - exp_labels:
+              job: devops-ai
+              instance: devops-ai:9090
+              severity: critical
+            exp_annotations:
+              summary: "DevOps AI metrics target is down"
+              description: "Prometheus cannot scrape job devops-ai (devops-ai:9090) for more than 1 minute."
+      - eval_time: 3m
+        alertname: DevOpsAITargetDown
+        exp_alerts: []
+
+  # 6. PrometheusTargetDown — Self-scrape down (for: 2m) -> FIRING -> RESOLVED
+  - interval: 1m
+    input_series:
+      - series: 'up{job="prometheus",instance="localhost:9090"}'
+        values: '1 0 0 0 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PrometheusTargetDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrometheusTargetDown
+        exp_alerts:
+          - exp_labels:
+              job: prometheus
+              instance: localhost:9090
+              severity: warning
+            exp_annotations:
+              summary: "Prometheus self-scrape target is down"
+              description: "Prometheus self-scrape for job prometheus (localhost:9090) has been failing for more than 2 minutes."
+      - eval_time: 4m
+        alertname: PrometheusTargetDown
+        exp_alerts: []
+
+  # 7. DevOpsAIHighSystemCPU — Sustained CPU > 85% (for: 5m) -> FIRING -> RESOLVED
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_system_cpu_usage_percent{instance="devops-ai:9090"}'
+        values: '90x12 50x6'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DevOpsAIHighSystemCPU
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAIHighSystemCPU
+        exp_alerts:
+          - exp_labels:
+              instance: devops-ai:9090
+              severity: warning
+            exp_annotations:
+              summary: "High host/VM system CPU utilization on DevOps AI"
+              description: "Host/VM-level system CPU utilization (psutil.cpu_percent via devops_ai_system_cpu_usage_percent, not per-container cAdvisor CPU) averaged above 85% over 5 minutes (current value: 90%)."
+      - eval_time: 15m
+        alertname: DevOpsAIHighSystemCPU
+        exp_alerts: []
