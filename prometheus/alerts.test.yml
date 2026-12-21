@@ -182,3 +182,105 @@ tests:
       - eval_time: 5m
         alertname: DevOpsAIAPITargetDown
         exp_alerts: []
+
+  # 10. TLS Certificate — Healthy (> 14 days) and unmonitored (no series) never alert
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_tls_cert_probe_success{target="devops.example.com:443"}'
+        values: '1x10'
+      - series: 'devops_ai_tls_cert_expired{target="devops.example.com:443"}'
+        values: '0x10'
+      - series: 'devops_ai_tls_cert_expiry_seconds_remaining{target="devops.example.com:443"}'
+        values: '2592000x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiringSoon
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateProbeFailed
+        exp_alerts: []
+
+  # 11. TLS Certificate — < 14 days triggers warning only; < 3 days transitions to critical
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_tls_cert_probe_success{target="devops.example.com:443"}'
+        values: '1x14'
+      - series: 'devops_ai_tls_cert_expired{target="devops.example.com:443"}'
+        values: '0x14'
+      - series: 'devops_ai_tls_cert_expiry_seconds_remaining{target="devops.example.com:443"}'
+        values: '864000x6 172800x7'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              target: devops.example.com:443
+              severity: warning
+            exp_annotations:
+              summary: "TLS certificate expires in less than 14 days"
+              description: "The TLS certificate for target devops.example.com:443 has 10d 0h 0m 0s remaining (below 14 days). Verify Caddy automatic ACME renewal logs and DNS/port 80-443 reachability."
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts:
+          - exp_labels:
+              target: devops.example.com:443
+              severity: critical
+            exp_annotations:
+              summary: "TLS certificate expired or expires in less than 3 days"
+              description: "The TLS certificate for target devops.example.com:443 is expired or has less than 3 days remaining. Immediate action required: inspect Caddy logs, ACME challenge reachability, and rate limits."
+
+  # 12. TLS Certificate — Unavailable endpoint (probe_success=0, expired=0) fires ProbeFailed, NOT expiry alerts
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_tls_cert_probe_success{target="devops.example.com:443"}'
+        values: '0x8'
+      - series: 'devops_ai_tls_cert_expired{target="devops.example.com:443"}'
+        values: '0x8'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiringSoon
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateProbeFailed
+        exp_alerts:
+          - exp_labels:
+              target: devops.example.com:443
+              severity: warning
+            exp_annotations:
+              summary: "TLS certificate probe failed"
+              description: "TLS certificate expiry probe for target devops.example.com:443 failed for more than 5 minutes (connectivity, timeout, or non-expiry verification failure). Certificate expiry cannot be verified until restored."
+
+  # 13. TLS Certificate — Already-expired certificate (probe_success=0, expired=1) fires Critical, NOT ProbeFailed
+  - interval: 1m
+    input_series:
+      - series: 'devops_ai_tls_cert_probe_success{target="devops.example.com:443"}'
+        values: '0x8'
+      - series: 'devops_ai_tls_cert_expired{target="devops.example.com:443"}'
+        values: '1x8'
+      - series: 'devops_ai_tls_cert_expiry_seconds_remaining{target="devops.example.com:443"}'
+        values: '-3600x8'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts:
+          - exp_labels:
+              target: devops.example.com:443
+              severity: critical
+            exp_annotations:
+              summary: "TLS certificate expired or expires in less than 3 days"
+              description: "The TLS certificate for target devops.example.com:443 is expired or has less than 3 days remaining. Immediate action required: inspect Caddy logs, ACME challenge reachability, and rate limits."
+      - eval_time: 5m
+        alertname: DevOpsAITLSCertificateProbeFailed
+        exp_alerts: []

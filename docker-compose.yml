@@ -23,6 +23,8 @@ services:
       - OLLAMA_HOST=${OLLAMA_HOST:-http://host.docker.internal:11434}
       - GRAFANA_ADMIN_USER=${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER must be set (non-default admin username)}
       - GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set (strong non-default password)}
+      - TLS_MONITOR_TARGET=${TLS_MONITOR_TARGET:-}
+      - TLS_MONITOR_SNI_HOSTNAME=${TLS_MONITOR_SNI_HOSTNAME:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

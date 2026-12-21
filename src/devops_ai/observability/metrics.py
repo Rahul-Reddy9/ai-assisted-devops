@@ -126,6 +126,39 @@ K8S_AVAILABLE_GAUGE = Gauge(
     multiprocess_mode="mostrecent",
 )
 
+# Phase 19.4.5 TLS Certificate Lifecycle Metrics
+TLS_CERT_PROBE_SUCCESS = Gauge(
+    "devops_ai_tls_cert_probe_success",
+    "TLS certificate verified probe success state (1 = valid trusted certificate, 0 = failed or expired)",
+    ["target"],
+    registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
+)
+
+TLS_CERT_EXPIRED = Gauge(
+    "devops_ai_tls_cert_expired",
+    "TLS certificate expiration state (1 = certificate is expired, 0 = not expired or unknown)",
+    ["target"],
+    registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
+)
+
+TLS_CERT_EXPIRY_TIMESTAMP = Gauge(
+    "devops_ai_tls_cert_expiry_timestamp_seconds",
+    "Unix timestamp (UTC) when the monitored TLS certificate expires",
+    ["target"],
+    registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
+)
+
+TLS_CERT_SECONDS_REMAINING = Gauge(
+    "devops_ai_tls_cert_expiry_seconds_remaining",
+    "Seconds remaining until the monitored TLS certificate expires",
+    ["target"],
+    registry=METRICS_REGISTRY,
+    multiprocess_mode="mostrecent",
+)
+
 LOG_ANOMALIES_COUNTER = Counter(
     "devops_ai_log_anomalies_detected_total",
     "Total operational log anomalies identified",
@@ -767,6 +800,41 @@ def record_finops_agent_execution(
     FINOPS_AGENT_EXECUTIONS_TOTAL.labels(status=safe_status, provider=safe_prov).inc()
     if duration_seconds is not None and duration_seconds >= 0:
         FINOPS_AGENT_DURATION_SECONDS.labels(provider=safe_prov).observe(duration_seconds)
+
+
+def _remove_gauge_label_safely(gauge: Gauge, **labels: str) -> None:
+    """Remove a labelset from a Gauge if present so stale values are not retained."""
+    try:
+        gauge.remove(*[labels[name] for name in gauge._labelnames])
+    except KeyError:
+        pass
+
+
+def record_tls_cert_metrics(
+    target: str,
+    *,
+    probe_success: bool,
+    cert_expired: bool = False,
+    expiry_timestamp: Optional[float] = None,
+    seconds_remaining: Optional[float] = None,
+) -> None:
+    """Record TLS certificate probe outcome, expiration state, and non-stale expiry telemetry."""
+    safe_target = (target or "unknown").strip()[:120] or "unknown"
+    TLS_CERT_PROBE_SUCCESS.labels(target=safe_target).set(1.0 if probe_success else 0.0)
+    TLS_CERT_EXPIRED.labels(target=safe_target).set(1.0 if cert_expired else 0.0)
+
+    if (
+        (probe_success or cert_expired)
+        and expiry_timestamp is not None
+        and math.isfinite(expiry_timestamp)
+        and seconds_remaining is not None
+        and math.isfinite(seconds_remaining)
+    ):
+        TLS_CERT_EXPIRY_TIMESTAMP.labels(target=safe_target).set(expiry_timestamp)
+        TLS_CERT_SECONDS_REMAINING.labels(target=safe_target).set(seconds_remaining)
+    else:
+        _remove_gauge_label_safely(TLS_CERT_EXPIRY_TIMESTAMP, target=safe_target)
+        _remove_gauge_label_safely(TLS_CERT_SECONDS_REMAINING, target=safe_target)
 
 
 def record_finops_recommendation(

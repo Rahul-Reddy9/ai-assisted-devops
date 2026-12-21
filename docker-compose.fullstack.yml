@@ -24,6 +24,8 @@ services:
       - DASHBOARD_SESSION_SECRET=${DASHBOARD_SESSION_SECRET:?DASHBOARD_SESSION_SECRET must be set (>= 32 chars)}
       - DASHBOARD_COOKIE_SECURE=${DASHBOARD_COOKIE_SECURE:-false}
       - API_CORS_ORIGINS=${API_CORS_ORIGINS:-["http://127.0.0.1:3001","http://localhost:3001"]}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-[]}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-["172.16.0.0/12"]}
       - FINOPS_STORAGE_DIR=/app/data/finops
       - RAG_VECTOR_STORE_PATH=/app/data/vector_store
       - INCIDENT_STORAGE_DIR=/app/.devops_ai/incidents

@@ -125,6 +125,52 @@
 
 ---
 
+### 2.6 `DevOpsAITLSCertificateExpiringSoon`
+- **Meaning:** The monitored TLS certificate expires in less than 14 days (`1209600s`) and at least 3 days (`259200s`).
+- **Severity & Trigger:** `warning` — `devops_ai_tls_cert_probe_success == 1 and devops_ai_tls_cert_expiry_seconds_remaining < 1209600 and devops_ai_tls_cert_expiry_seconds_remaining >= 259200` for `5m`.
+- **Likely Causes:** Caddy automatic ACME renewal (~30 days before expiry) was delayed or blocked by DNS, port `80`/`443` reachability, or temporary Let's Encrypt rate limits.
+- **Initial Diagnostics:**
+  ```powershell
+  docker compose -f docker-compose.fullstack.yml -f docker-compose.tls.yml logs --tail 100 caddy
+  ```
+  - Prometheus query: `devops_ai_tls_cert_expiry_seconds_remaining / 86400`
+- **Safe Recovery:** Fix DNS/firewall/ACME challenge reachability; do **not** delete `caddy_data`. Restart `caddy` only if needed after fixing root cause.
+- **Verification:** `devops_ai_tls_cert_expiry_seconds_remaining >= 1209600` and `devops_ai_tls_cert_probe_success == 1`.
+- **False-Positive / Stale-Metric Considerations:** Guarded by `probe_success == 1` and `>= 259200` (non-overlapping with critical). Emits no series when `TLS_MONITOR_TARGET` is unset.
+
+---
+
+### 2.7 `DevOpsAITLSCertificateExpiryCritical`
+- **Meaning:** The monitored TLS certificate is already expired (`devops_ai_tls_cert_expired == 1`) or expires in less than 3 days (`259200s`).
+- **Severity & Trigger:** `critical` — `(devops_ai_tls_cert_probe_success == 1 and devops_ai_tls_cert_expiry_seconds_remaining < 259200) or devops_ai_tls_cert_expired == 1` for `5m`.
+- **Likely Causes:** Prolonged ACME renewal failure, expired certificate still served, or `caddy_data` volume issue.
+- **Initial Diagnostics:**
+  ```powershell
+  docker compose -f docker-compose.fullstack.yml -f docker-compose.tls.yml logs --tail 100 caddy
+  openssl s_client -connect <APP_DOMAIN>:443 -servername <APP_DOMAIN> </dev/null 2>/dev/null | openssl x509 -noout -dates
+  ```
+  - Prometheus queries: `devops_ai_tls_cert_expired`, `devops_ai_tls_cert_expiry_seconds_remaining`
+- **Safe Recovery:** Restore port `80`/`443` ACME challenge access, verify `caddy_data` disk space and permissions, and restart `caddy` without `-v`.
+- **Verification:** `devops_ai_tls_cert_probe_success == 1`, `devops_ai_tls_cert_expired == 0`, and `devops_ai_tls_cert_expiry_seconds_remaining >= 1209600`.
+- **False-Positive / Stale-Metric Considerations:** Already-expired certificates set `cert_expired=1` via `X509_V_ERR_CERT_HAS_EXPIRED` diagnostic inspection rather than triggering `ProbeFailed`.
+
+---
+
+### 2.8 `DevOpsAITLSCertificateProbeFailed`
+- **Meaning:** `TLSCertificateMonitor` could not verify or reach `TLS_MONITOR_TARGET` for 5 minutes (network timeout, connection refused, untrusted CA, or hostname mismatch), excluding expired certificates.
+- **Severity & Trigger:** `warning` — `devops_ai_tls_cert_probe_success == 0 and devops_ai_tls_cert_expired == 0` for `5m`.
+- **Likely Causes:** `caddy` down, DNS/network issue between `devops-ai-metrics` and `TLS_MONITOR_TARGET`, missing `TLS_MONITOR_SNI_HOSTNAME` when probing `caddy:443`, or self-signed/untrusted certificate.
+- **Initial Diagnostics:**
+  ```powershell
+  docker compose logs --tail 50 devops-ai | Select-String "TLS certificate"
+  ```
+  - Prometheus queries: `devops_ai_tls_cert_probe_success`, `devops_ai_tls_cert_expired`
+- **Safe Recovery:** Verify `TLS_MONITOR_TARGET` and `TLS_MONITOR_SNI_HOSTNAME`, check `caddy` health, and confirm network connectivity. Note: on generic failure, `expiry_timestamp_seconds` and `seconds_remaining` are removed so stale values are not displayed as current.
+- **Verification:** `devops_ai_tls_cert_probe_success == 1` and fresh `devops_ai_tls_cert_expiry_seconds_remaining` appears.
+- **False-Positive / Stale-Metric Considerations:** Never fires when `TLS_MONITOR_TARGET` is empty (unmonitored) or when the certificate is expired (`cert_expired == 1`).
+
+---
+
 ## 3. Operational Procedures
 
 ### Inspecting Active Alerts, Targets & Alertmanager

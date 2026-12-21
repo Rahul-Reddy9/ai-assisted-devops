@@ -4,6 +4,7 @@
 
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+import ipaddress
 import time
 from typing import Optional
 import uuid
@@ -12,7 +13,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from devops_ai import __version__
 from devops_ai.api.auth import APIHTTPError
@@ -306,6 +311,38 @@ def _map_devops_ai_error(exc: DevOpsAIError) -> int:
     return 500
 
 
+class _InternalProbeAwareTrustedHostMiddleware(TrustedHostMiddleware):
+    """Enforce TrustedHostMiddleware while allowing internal healthcheck and Prometheus scrapes."""
+
+    def __init__(self, app: ASGIApp, allowed_hosts: list[str], www_redirect: bool = False) -> None:
+        super().__init__(app, allowed_hosts=allowed_hosts, www_redirect=www_redirect)
+
+    @staticmethod
+    def _is_private_peer(client_host: str) -> bool:
+        try:
+            return ipaddress.ip_address(client_host).is_private
+        except ValueError:
+            return False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            client = scope.get("client")
+            client_host = client[0] if client else ""
+            host = Headers(scope=scope).get("host", "").split(":")[0].lower()
+            if (
+                path == "/api/v1/health"
+                and client_host in ("127.0.0.1", "::1")
+                and host == "127.0.0.1"
+            ):
+                await self.app(scope, receive, send)
+                return
+            if path == "/metrics" and host == "api" and self._is_private_peer(client_host):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     """Create and configure the FastAPI dashboard backend application."""
     resolved_settings = settings or get_settings()
@@ -389,6 +426,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                         status_code=status_code,
                         duration_seconds=elapsed,
                     )
+
+    effective_allowed_hosts = resolved_settings.get_effective_allowed_hosts()
+    app.add_middleware(
+        _InternalProbeAwareTrustedHostMiddleware,
+        allowed_hosts=effective_allowed_hosts,
+        www_redirect=False,
+    )
+    if resolved_settings.trusted_proxy_ips:
+        app.add_middleware(
+            ProxyHeadersMiddleware,
+            trusted_hosts=list(resolved_settings.trusted_proxy_ips),
+        )
 
     @app.exception_handler(APIHTTPError)
     async def api_http_error_handler(request: Request, exc: APIHTTPError) -> JSONResponse:

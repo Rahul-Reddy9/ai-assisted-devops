@@ -3,13 +3,22 @@
 """Tests for Docker Compose monitoring orchestration and Prometheus/Grafana provisioning."""
 
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+
 import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
+FULLSTACK_COMPOSE_FILE = REPO_ROOT / "docker-compose.fullstack.yml"
 BRIDGE_COMPOSE_FILE = REPO_ROOT / "docker-compose.monitoring-bridge.yml"
+TLS_COMPOSE_FILE = REPO_ROOT / "docker-compose.tls.yml"
+CADDYFILE_PATH = REPO_ROOT / "caddy" / "Caddyfile"
+NGINX_CONF_PATH = REPO_ROOT / "frontend" / "nginx.conf"
 PROMETHEUS_CONFIG = REPO_ROOT / "prometheus" / "prometheus.yml"
 PROMETHEUS_FULLSTACK_CONFIG = REPO_ROOT / "prometheus" / "prometheus.fullstack.yml"
 PROMETHEUS_ALERTS = REPO_ROOT / "prometheus" / "alerts.yml"
@@ -355,6 +364,21 @@ def test_prometheus_alerting_rules_and_wiring(compose_data: dict, prometheus_dat
         "PrometheusTargetDown": ("warning", "2m", 'up{job="prometheus"}'),
         "DevOpsAIHighSystemCPU": ("warning", "5m", "devops_ai_system_cpu_usage_percent"),
         "DevOpsAIAPIHigh5xxRate": ("critical", "5m", "devops_ai_api_http_requests_total"),
+        "DevOpsAITLSCertificateExpiringSoon": (
+            "warning",
+            "5m",
+            "devops_ai_tls_cert_expiry_seconds_remaining",
+        ),
+        "DevOpsAITLSCertificateExpiryCritical": (
+            "critical",
+            "5m",
+            "devops_ai_tls_cert_expiry_seconds_remaining",
+        ),
+        "DevOpsAITLSCertificateProbeFailed": (
+            "warning",
+            "5m",
+            "devops_ai_tls_cert_probe_success",
+        ),
     }
     assert set(rules_by_name.keys()) == set(expected_rules.keys())
 
@@ -438,7 +462,52 @@ def test_prometheus_alert_lifecycle_unit_test_file() -> None:
         "DevOpsAIAPITargetDown",
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
+        "DevOpsAITLSCertificateExpiringSoon",
+        "DevOpsAITLSCertificateExpiryCritical",
+        "DevOpsAITLSCertificateProbeFailed",
     }.issubset(tested_alerts)
+
+
+def test_compose_tls_monitoring_environment_wiring() -> None:
+    """Verify TLS_MONITOR_TARGET and TLS_MONITOR_SNI_HOSTNAME are wired only to devops-ai."""
+    scenarios = [
+        {
+            "TLS_MONITOR_TARGET": "devops.example.com:443",
+            "TLS_MONITOR_SNI_HOSTNAME": "devops.example.com",
+        },
+        {
+            "TLS_MONITOR_TARGET": "",
+            "TLS_MONITOR_SNI_HOSTNAME": "",
+        },
+        {
+            "TLS_MONITOR_TARGET": "caddy:443",
+            "TLS_MONITOR_SNI_HOSTNAME": None,
+        },
+        {
+            "TLS_MONITOR_TARGET": "caddy:443",
+            "TLS_MONITOR_SNI_HOSTNAME": "devops.example.com",
+        },
+    ]
+
+    for overrides in scenarios:
+        res = _run_merged_compose_config(overrides)
+        if res.returncode != 0 and "unknown shorthand flag" in res.stderr:
+            pytest.skip("docker compose CLI plugin unavailable in restricted sandbox")
+        assert res.returncode == 0, f"Compose render failed for {overrides}: {res.stderr}"
+
+        merged = yaml.safe_load(res.stdout)
+        services = merged["services"]
+        devops_env = services["devops-ai"].get("environment", {})
+        assert devops_env.get("TLS_MONITOR_TARGET") == (overrides["TLS_MONITOR_TARGET"] or "")
+        assert devops_env.get("TLS_MONITOR_SNI_HOSTNAME") == (
+            overrides["TLS_MONITOR_SNI_HOSTNAME"] or ""
+        )
+
+        # Unrelated services must not receive TLS_MONITOR_* variables
+        for other in ("prometheus", "grafana", "alertmanager", "api", "frontend", "caddy"):
+            other_env = services[other].get("environment", {})
+            assert "TLS_MONITOR_TARGET" not in other_env
+            assert "TLS_MONITOR_SNI_HOSTNAME" not in other_env
 
 
 def test_grafana_requires_non_default_credentials_and_env_example(compose_data: dict) -> None:
@@ -469,6 +538,271 @@ def test_grafana_requires_non_default_credentials_and_env_example(compose_data: 
     ):
         assert required_var in content, f"Missing {required_var} in .env.example"
     assert "AIzaSy" not in content
+
+
+def _parse_caddyfile_blocks(text: str) -> dict[str, dict]:
+    """Parse a Caddyfile into comment-stripped top-level blocks and nested sub-blocks."""
+    blocks: dict[str, dict] = {}
+    stack: list[dict] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line == "{":
+            node = {"directives": [], "subblocks": {}}
+            if not stack:
+                blocks["_global"] = node
+            stack.append(node)
+        elif line.endswith("{"):
+            name = line[:-1].strip()
+            node = {"directives": [], "subblocks": {}}
+            if not stack:
+                blocks[name] = node
+            else:
+                stack[-1]["subblocks"][name] = node
+            stack.append(node)
+        elif line == "}":
+            if not stack:
+                raise ValueError("Unmatched closing brace in Caddyfile.")
+            stack.pop()
+        else:
+            if not stack:
+                raise ValueError(f"Unexpected top-level directive outside block: {line}")
+            stack[-1]["directives"].append(line)
+
+    if stack:
+        raise ValueError("Unclosed block in Caddyfile.")
+    return blocks
+
+
+def _assert_valid_caddyfile_structure(text: str) -> None:
+    """Validate required Caddyfile directives and their exact block placement."""
+    blocks = _parse_caddyfile_blocks(text)
+    assert "_global" in blocks, "Caddyfile must define a global options block"
+    global_directives = blocks["_global"]["directives"]
+    assert "email {$ACME_EMAIL}" in global_directives
+    assert "admin off" in global_directives
+
+    assert "{$APP_DOMAIN}" in blocks, "Caddyfile must define {$APP_DOMAIN} site block"
+    site = blocks["{$APP_DOMAIN}"]
+    assert "admin off" not in site["directives"], "admin off belongs in global block, not site"
+    assert "http://{$APP_DOMAIN}" not in blocks, "HTTP-only site block would disable auto HTTPS"
+    assert "encode zstd gzip" in site["directives"]
+    assert "reverse_proxy frontend:8080" in site["directives"]
+
+    tls_block = site["subblocks"].get("tls")
+    assert tls_block is not None, "Site block must define tls sub-block"
+    assert "protocols tls1.2 tls1.3" in tls_block["directives"]
+
+    header_block = site["subblocks"].get("header")
+    assert header_block is not None, "Site block must define header sub-block"
+    assert 'Strict-Transport-Security "max-age=300"' in header_block["directives"]
+    hsts_text = "\n".join(header_block["directives"])
+    assert "includeSubDomains" not in hsts_text
+    assert "preload" not in hsts_text
+
+    log_block = site["subblocks"].get("log")
+    assert log_block is not None, "Site block must define log sub-block"
+    assert "output stdout" in log_block["directives"]
+    assert "format json" in log_block["directives"]
+
+
+def _run_merged_compose_config(
+    env_overrides: dict[str, str | None],
+) -> subprocess.CompletedProcess[str]:
+    """Run `docker compose ... config` across all 4 production Compose files."""
+    docker_bin = shutil.which("docker")
+    assert docker_bin is not None, "docker CLI must be available for Compose validation"
+
+    env = os.environ.copy()
+    base_vars = {
+        "GRAFANA_ADMIN_USER": "audituser",
+        "GRAFANA_ADMIN_PASSWORD": "AuditPassword123!",
+        "DASHBOARD_SESSION_SECRET": "0123456789abcdef0123456789abcdef",
+        "APP_DOMAIN": "devops.example.com",
+        "ACME_EMAIL": "ops@example.com",
+    }
+    base_vars.update({k: v for k, v in env_overrides.items() if v is not None})
+    for k, v in env_overrides.items():
+        if v is None:
+            env.pop(k, None)
+            base_vars.pop(k, None)
+    env.update(base_vars)
+
+    cmd = [
+        docker_bin,
+        "compose",
+        "-f",
+        str(COMPOSE_FILE),
+        "-f",
+        str(FULLSTACK_COMPOSE_FILE),
+        "-f",
+        str(BRIDGE_COMPOSE_FILE),
+        "-f",
+        str(TLS_COMPOSE_FILE),
+        "config",
+    ]
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+
+
+def test_tls_reverse_proxy_overlay_and_caddyfile() -> None:
+    """Verify optional Caddy TLS Compose overlay and Caddyfile directive context."""
+    assert TLS_COMPOSE_FILE.is_file(), f"Missing {TLS_COMPOSE_FILE}"
+    assert CADDYFILE_PATH.is_file(), f"Missing {CADDYFILE_PATH}"
+
+    tls_data = yaml.safe_load(TLS_COMPOSE_FILE.read_text(encoding="utf-8"))
+    assert isinstance(tls_data, dict)
+    caddy = tls_data["services"]["caddy"]
+    assert caddy["image"] == "caddy:2.9.1-alpine"
+    assert caddy["ports"] == ["80:80", "443:443"]
+    assert not any("2019" in str(p) for p in caddy["ports"])
+    assert caddy["networks"] == ["devops-ai-fullstack"]
+    assert caddy["depends_on"]["frontend"]["condition"] == "service_healthy"
+    assert str(caddy["cpus"]) == "0.25"
+    assert caddy["mem_limit"] == "128m"
+    assert caddy["logging"]["driver"] == "json-file"
+
+    volumes = [str(v) for v in caddy["volumes"]]
+    assert "./caddy/Caddyfile:/etc/caddy/Caddyfile:ro" in volumes
+    assert "caddy_data:/data" in volumes
+    assert "caddy_config:/config" in volumes
+    assert {"caddy_data", "caddy_config"}.issubset(set(tls_data.get("volumes", {}).keys()))
+
+    env_text = "\n".join(str(e) for e in caddy.get("environment", []))
+    assert "APP_DOMAIN:?" in env_text
+    assert "ACME_EMAIL:?" in env_text
+
+    caddyfile = CADDYFILE_PATH.read_text(encoding="utf-8")
+    _assert_valid_caddyfile_structure(caddyfile)
+
+    # Negative checks: commented-out or misplaced directives must fail validation
+    with pytest.raises(AssertionError):
+        _assert_valid_caddyfile_structure(caddyfile.replace("admin off", "# admin off"))
+    with pytest.raises(AssertionError):
+        _assert_valid_caddyfile_structure(
+            caddyfile.replace("admin off\n", "").replace(
+                "reverse_proxy frontend:8080", "admin off\n\treverse_proxy frontend:8080"
+            )
+        )
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "APP_DOMAIN=" in env_example
+    assert "ACME_EMAIL=" in env_example
+
+
+def test_merged_production_compose_port_exposure_and_wiring() -> None:
+    """Render full merged Compose config and verify public vs loopback-only port bindings."""
+    result = _run_merged_compose_config({})
+    if result.returncode != 0 and "unknown shorthand flag" in result.stderr:
+        pytest.skip("docker compose CLI plugin unavailable in restricted sandbox")
+    assert result.returncode == 0, f"Merged compose failed: {result.stderr}"
+
+    merged = yaml.safe_load(result.stdout)
+    services = merged["services"]
+    assert {
+        "devops-ai",
+        "prometheus",
+        "grafana",
+        "alertmanager",
+        "api",
+        "frontend",
+        "caddy",
+    }.issubset(set(services.keys()))
+
+    # Caddy is the ONLY service publishing public ports 80 and 443; admin 2019 is never published
+    caddy_ports = services["caddy"].get("ports", [])
+    published_caddy = {(p.get("published"), p.get("target"), p.get("host_ip")) for p in caddy_ports}
+    assert (80, 80) in {(p[0], p[1]) for p in published_caddy} or ("80", 80) in {
+        (str(p[0]), p[1]) for p in published_caddy
+    }
+    assert (443, 443) in {(p[0], p[1]) for p in published_caddy} or ("443", 443) in {
+        (str(p[0]), p[1]) for p in published_caddy
+    }
+    assert all(str(p.get("published")) != "2019" and p.get("target") != 2019 for p in caddy_ports)
+
+    # Loopback-only bindings for all other exposed services
+    for svc_name, expected_port in (
+        ("api", 8000),
+        ("frontend", 3001),
+        ("devops-ai", 9090),
+        ("prometheus", 9091),
+        ("grafana", 3000),
+    ):
+        ports = services[svc_name].get("ports", [])
+        assert len(ports) == 1, f"{svc_name} must expose exactly one port mapping"
+        assert ports[0].get("host_ip") == "127.0.0.1", f"{svc_name} must bind to 127.0.0.1"
+        assert int(ports[0].get("published")) == expected_port
+
+    # Alertmanager remains completely unexposed to the host
+    assert not services["alertmanager"].get("ports"), "alertmanager must not publish host ports"
+
+    # Caddy joins devops-ai-fullstack (same network as frontend) and depends on healthy frontend
+    assert "devops-ai-fullstack" in services["caddy"].get("networks", {})
+    assert "devops-ai-fullstack" in services["frontend"].get("networks", {})
+    assert services["caddy"]["depends_on"]["frontend"]["condition"] == "service_healthy"
+
+    # Caddyfile read-only mount and persistent Caddy volumes
+    caddy_vols = services["caddy"].get("volumes", [])
+    assert any(
+        v.get("target") == "/etc/caddy/Caddyfile" and v.get("read_only") is True for v in caddy_vols
+    )
+    assert {"caddy_data", "caddy_config"}.issubset(set(merged.get("volumes", {}).keys()))
+
+
+def test_tls_compose_negative_env_variables() -> None:
+    """Verify missing or empty APP_DOMAIN / ACME_EMAIL fail Compose rendering."""
+    probe = _run_merged_compose_config({})
+    if probe.returncode != 0 and "unknown shorthand flag" in probe.stderr:
+        pytest.skip("docker compose CLI plugin unavailable in restricted sandbox")
+    assert probe.returncode == 0
+
+    for var_name in ("APP_DOMAIN", "ACME_EMAIL"):
+        missing_res = _run_merged_compose_config({var_name: None})
+        assert missing_res.returncode != 0, f"Missing {var_name} must fail compose config"
+        assert var_name in missing_res.stderr
+
+        empty_res = _run_merged_compose_config({var_name: ""})
+        assert empty_res.returncode != 0, f"Empty {var_name} must fail compose config"
+        assert var_name in empty_res.stderr
+
+
+def test_nginx_reverse_proxy_and_real_ip_configuration() -> None:
+    """Verify frontend/nginx.conf preserves Caddy HTTPS scheme and trusts only Docker bridge CIDRs."""
+    assert NGINX_CONF_PATH.is_file(), f"Missing {NGINX_CONF_PATH}"
+    raw = NGINX_CONF_PATH.read_text(encoding="utf-8")
+    lines = [ln.split("#", 1)[0].strip() for ln in raw.splitlines() if ln.split("#", 1)[0].strip()]
+    cleaned = "\n".join(lines)
+
+    # Scheme mapping from Caddy X-Forwarded-Proto
+    map_match = re.search(
+        r"map\s+\$http_x_forwarded_proto\s+\$forwarded_proto\s*\{([^}]+)\}", cleaned
+    )
+    assert map_match is not None, "nginx.conf must map $http_x_forwarded_proto to $forwarded_proto"
+    map_body = map_match.group(1)
+    assert "default $scheme;" in map_body
+    assert "https   https;" in map_body or "https https;" in re.sub(r"\s+", " ", map_body)
+    assert "http    http;" in map_body or "http http;" in re.sub(r"\s+", " ", map_body)
+
+    # Trusted proxy CIDRs only (no wildcard or 0.0.0.0/0)
+    assert "listen 8080;" in cleaned
+    assert "set_real_ip_from 172.16.0.0/12;" in cleaned
+    assert "set_real_ip_from 10.0.0.0/8;" in cleaned
+    assert "set_real_ip_from 192.168.0.0/16;" in cleaned
+    assert "set_real_ip_from 0.0.0.0/0" not in cleaned
+    assert "set_real_ip_from *;" not in cleaned
+    assert "real_ip_header X-Forwarded-For;" in cleaned
+    assert "real_ip_recursive on;" in cleaned
+
+    # FastAPI proxy_pass and forwarded headers inside location /api/
+    api_loc = re.search(r"location\s+/api/\s*\{([^}]+)\}", cleaned)
+    assert api_loc is not None, "nginx.conf must define location /api/"
+    api_body = api_loc.group(1)
+    assert "proxy_pass http://api:8000/api/;" in api_body
+    assert "proxy_set_header Host $http_host;" in api_body
+    assert "proxy_set_header X-Real-IP $remote_addr;" in api_body
+    assert "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;" in api_body
+    assert "proxy_set_header X-Forwarded-Proto $forwarded_proto;" in api_body
 
 
 def test_alertmanager_integration_and_safe_config(

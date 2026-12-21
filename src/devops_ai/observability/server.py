@@ -22,6 +22,7 @@ from devops_ai.observability.metrics import (
     update_system_metrics,
 )
 from devops_ai.observability.provider_monitor import ProviderMonitor
+from devops_ai.observability.tls_monitor import TLSCertificateMonitor
 
 logger = get_logger("observability.server")
 
@@ -212,6 +213,7 @@ class MetricsServer:
         self._docker_monitor = DockerMonitor()
         self._k8s_monitor = K8sMonitor()
         self._provider_monitor = ProviderMonitor()
+        self._tls_monitor = TLSCertificateMonitor()
         self._state_lock = threading.Lock()
         self._probe_failures: Dict[str, int] = {}
         self._probe_next_allowed: Dict[str, float] = {}
@@ -312,6 +314,10 @@ class MetricsServer:
         telemetry = self._provider_monitor.probe_all(timeout=timeout, active_only=True)
         return any(item.is_healthy for item in telemetry.values()) if telemetry else True
 
+    def _run_probe_tls_cert(self, timeout: float) -> bool:
+        status = self._tls_monitor.check_certificate(timeout=timeout)
+        return True if status is None else status.probe_success
+
     def _run_health_probes_once(self) -> None:
         """Run local maintenance synchronously and isolate each network probe on a daemon thread."""
         local_steps = (
@@ -336,6 +342,8 @@ class MetricsServer:
             "k8s_probe": self._run_probe_k8s,
             "provider_probe": self._run_probe_providers,
         }
+        if self._tls_monitor.is_configured:
+            probe_specs["tls_cert_probe"] = self._run_probe_tls_cert
 
         launched: List[Tuple[str, threading.Event, Dict[str, bool]]] = []
         for name, probe_fn in probe_specs.items():

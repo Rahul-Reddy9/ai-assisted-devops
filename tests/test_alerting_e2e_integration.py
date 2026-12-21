@@ -42,6 +42,9 @@ def test_prometheus_rules_align_with_alertmanager_routing_and_inhibition() -> No
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
         "DevOpsAIAPIHigh5xxRate",
+        "DevOpsAITLSCertificateExpiringSoon",
+        "DevOpsAITLSCertificateExpiryCritical",
+        "DevOpsAITLSCertificateProbeFailed",
     }
 
     route = am_data["route"]
@@ -113,6 +116,9 @@ def test_lifecycle_unit_tests_cover_all_transitions() -> None:
         "PrometheusTargetDown",
         "DevOpsAIHighSystemCPU",
         "DevOpsAIAPIHigh5xxRate",
+        "DevOpsAITLSCertificateExpiringSoon",
+        "DevOpsAITLSCertificateExpiryCritical",
+        "DevOpsAITLSCertificateProbeFailed",
     }
     assert firing_seen == expected
     assert inactive_seen == expected
