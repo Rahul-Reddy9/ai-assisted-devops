@@ -57,7 +57,7 @@ groups:
   - name: devops_ai_tls_certificates
     rules:
       - alert: DevOpsAITLSCertificateExpiringSoon
-        expr: devops_ai_tls_cert_probe_success == 1 and devops_ai_tls_cert_expiry_seconds_remaining < 1209600 and devops_ai_tls_cert_expiry_seconds_remaining >= 259200
+        expr: devops_ai_tls_cert_expiry_seconds_remaining < 1209600 and devops_ai_tls_cert_expiry_seconds_remaining >= 259200 and devops_ai_tls_cert_probe_success == 1
         for: 5m
         labels:
           severity: warning

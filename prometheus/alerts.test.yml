@@ -211,7 +211,7 @@ tests:
       - series: 'devops_ai_tls_cert_expired{target="devops.example.com:443"}'
         values: '0x14'
       - series: 'devops_ai_tls_cert_expiry_seconds_remaining{target="devops.example.com:443"}'
-        values: '864000x7 172800x7'
+        values: '864000x6 172800x7'
     alert_rule_test:
       - eval_time: 5m
         alertname: DevOpsAITLSCertificateExpiringSoon
@@ -223,6 +223,9 @@ tests:
               summary: "TLS certificate expires in less than 14 days"
               description: "The TLS certificate for target devops.example.com:443 has 10d remaining (below 14 days). Verify Caddy automatic ACME renewal logs and DNS/port 80-443 reachability."
       - eval_time: 5m
+        alertname: DevOpsAITLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 11m
         alertname: DevOpsAITLSCertificateExpiryCritical
         exp_alerts: []
       - eval_time: 12m
