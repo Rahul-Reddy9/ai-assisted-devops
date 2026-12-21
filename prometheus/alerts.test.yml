@@ -221,7 +221,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "TLS certificate expires in less than 14 days"
-              description: "The TLS certificate for target devops.example.com:443 has 10d remaining (below 14 days). Verify Caddy automatic ACME renewal logs and DNS/port 80-443 reachability."
+              description: "The TLS certificate for target devops.example.com:443 has 10d 0h 0m 0s remaining (below 14 days). Verify Caddy automatic ACME renewal logs and DNS/port 80-443 reachability."
       - eval_time: 5m
         alertname: DevOpsAITLSCertificateExpiryCritical
         exp_alerts: []
