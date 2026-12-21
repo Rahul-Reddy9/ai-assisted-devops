@@ -59,10 +59,36 @@ DevOps AI does not bundle an automated backup scheduler; operators are responsib
 
 ### Backing Up Docker Named Volumes (Stop Writers First)
 
-To guarantee consistent SQLite (`vector_store`), JSON (`incidents`), and `.db` (`metrics_spool`) backups, stop active writers before archiving:
+DevOps AI does **not** include an automated backup scheduler (`Not implemented`). Operators must schedule backups against quiescent volumes (`Recommended future procedure`).
+
+Persistent volumes across the full production stack:
+- `devops_ai_api_state` (`/app/.devops_ai`): SQLite dashboard database (`dashboard.db`) and incidents.
+- `devops_ai_api_data` (`/app/data`): FinOps & RAG vector store data.
+- `devops_ai_data` (`/app/data`) & `devops_ai_incidents` (`/app/.devops_ai/incidents`): Observability metrics spool and standalone incidents.
+- `caddy_data` (`/data`) & `caddy_config` (`/config`): Let's Encrypt TLS certificates, account keys, and Caddy state (**critical to preserve**).
+- `prometheus_data`, `grafana_data`, `alertmanager_data`: Monitoring TSDB, dashboards/users, and Alertmanager silences.
+
+Recommended frequency & retention: daily encrypted archives (`gpg` / KMS-encrypted, `0600` permissions, 30-day retention) for `devops_ai_api_state`, `devops_ai_api_data`, `caddy_data`, and `caddy_config`; weekly for monitoring volumes.
+
+To guarantee consistent SQLite (`dashboard.db`, `vector_store`), JSON (`incidents`), and Caddy certificate backups, stop active writers before archiving:
 
 ```bash
-docker compose stop devops-ai prometheus grafana
+docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml -f docker-compose.tls.yml stop caddy api frontend devops-ai prometheus grafana
+
+docker run --rm \
+  -v ai-assisted-devops-fullstack_devops_ai_api_state:/source:ro \
+  -v "${PWD}/backups:/backup" \
+  alpine:3.20 tar czf /backup/devops_ai_api_state.tar.gz -C /source .
+
+docker run --rm \
+  -v ai-assisted-devops-fullstack_devops_ai_api_data:/source:ro \
+  -v "${PWD}/backups:/backup" \
+  alpine:3.20 tar czf /backup/devops_ai_api_data.tar.gz -C /source .
+
+docker run --rm \
+  -v ai-assisted-devops-fullstack_caddy_data:/source:ro \
+  -v "${PWD}/backups:/backup" \
+  alpine:3.20 tar czf /backup/caddy_data.tar.gz -C /source .
 
 docker run --rm \
   -v ai-assisted-devops_devops_ai_data:/source:ro \
@@ -74,8 +100,10 @@ docker run --rm \
   -v "${PWD}/backups:/backup" \
   alpine:3.20 tar czf /backup/devops_ai_incidents.tar.gz -C /source .
 
-docker compose start devops-ai prometheus grafana
+docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml -f docker-compose.tls.yml start caddy api frontend devops-ai prometheus grafana
 ```
+
+> **Restore Order & Verification:** Restore `caddy_data` / `caddy_config` and `devops_ai_api_state` / `devops_ai_api_data` **before** starting containers (`up -d`). After host/disk failure recovery, verify `api` `/api/v1/health`, `caddy` HTTPS handshake, and dashboard login before reopening public traffic.
 
 ### Restoring Docker Named Volumes
 

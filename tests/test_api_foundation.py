@@ -2,11 +2,13 @@
 # Licensed under the Apache License, Version 2.0
 """Tests for FastAPI app factory, headers, CORS, error envelopes, and CLI isolation."""
 
+from pathlib import Path
 import sys
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
+import pytest
 from typer.testing import CliRunner
 
 from devops_ai import __version__
@@ -39,7 +41,7 @@ def test_app_factory_openapi_public_health_and_security_headers(tmp_path):
     settings = _dev_settings(tmp_path)
     app = create_app(settings)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:3001") as client:
         health_resp = client.get("/api/v1/health")
         assert health_resp.status_code == 200
         assert health_resp.json() == {
@@ -70,7 +72,7 @@ def test_cors_allowlist_and_production_openapi_disabled(tmp_path):
     )
     app = create_app(prod_settings)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:3001") as client:
         assert client.get("/api/v1/openapi.json").status_code == 404
 
         preflight_ok = client.options(
@@ -158,7 +160,7 @@ def test_prose_error_message_with_embedded_url_preserves_context(tmp_path):
             provider="ollama",
         )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:3001") as client:
         res = client.get("/_test/prose-url-err")
         assert res.status_code == 502
         msg = res.json()["error"]["message"]
@@ -355,3 +357,195 @@ def test_production_secret_cookie_and_cors_hardening(tmp_path) -> None:
         api_cors_origins=["http://127.0.0.1:3001"],
     )
     assert len(resolve_signing_key(dev_settings)) == 32
+
+
+def test_allowed_hosts_and_trusted_proxy_settings_validation() -> None:
+    """Verify ALLOWED_HOSTS and TRUSTED_PROXY_IPS validation across dev and prod."""
+    for bad_hosts in (
+        ["*"],
+        ["*.devops.example.com"],
+        [""],
+        ["https://devops.example.com"],
+        ["devops.example.com/api"],
+        ["devops.example.com:443"],
+        ["bad host"],
+    ):
+        with pytest.raises(ValidationError):
+            Settings(app_env="production", allowed_hosts=bad_hosts)
+
+    for internal_host in (["api"], ["frontend"], ["prometheus"]):
+        with pytest.raises(ValidationError):
+            Settings(
+                app_env="production",
+                api_cors_origins=["https://devops.example.com"],
+                allowed_hosts=internal_host,
+            )
+
+    for bad_proxies in (["*"], ["not-an-ip"], ["172.16.0.0/99"], [""]):
+        with pytest.raises(ValidationError):
+            Settings(app_env="production", trusted_proxy_ips=bad_proxies)
+
+    prod_explicit = Settings(
+        app_env="production",
+        api_cors_origins=["https://devops.example.com"],
+        allowed_hosts=["DevOps.Example.com"],
+        trusted_proxy_ips=["172.16.0.0/12"],
+    )
+    assert prod_explicit.get_effective_allowed_hosts() == ["devops.example.com"]
+    assert prod_explicit.trusted_proxy_ips == ["172.16.0.0/12"]
+
+    prod_derived = Settings(
+        app_env="production",
+        api_cors_origins=["https://app.example.com"],
+    )
+    assert prod_derived.get_effective_allowed_hosts() == ["app.example.com"]
+
+    dev_default = Settings(app_env="development")
+    assert {"localhost", "127.0.0.1", "[::1]", "testserver"}.issubset(
+        set(dev_default.get_effective_allowed_hosts())
+    )
+
+
+def test_trusted_host_middleware_registration_and_enforcement(tmp_path: Path) -> None:
+    """Verify TrustedHostMiddleware rejects untrusted Host headers while preserving valid/internal access."""
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    dev_app = create_app(_dev_settings(tmp_path, app_env="development"))
+    assert any(issubclass(m.cls, TrustedHostMiddleware) for m in dev_app.user_middleware)
+    with TestClient(dev_app) as client:
+        assert client.get("/api/v1/health", headers={"Host": "localhost:3001"}).status_code == 200
+        assert client.get("/api/v1/health", headers={"Host": "127.0.0.1:3001"}).status_code == 200
+        rejected = client.get("/api/v1/health", headers={"Host": "evil.example.com"})
+        assert rejected.status_code == 400
+
+    prod_settings = Settings(
+        app_env="production",
+        dashboard_db_path=str(tmp_path / "prod_host.db"),
+        dashboard_session_secret=SecretStr("0123456789abcdef0123456789abcdef"),
+        dashboard_cookie_secure=True,
+        api_cors_origins=["https://devops.example.com"],
+        allowed_hosts=["devops.example.com"],
+        trusted_proxy_ips=["172.16.0.0/12"],
+    )
+    prod_app = create_app(prod_settings)
+    assert any(m.cls is ProxyHeadersMiddleware for m in prod_app.user_middleware)
+    with TestClient(prod_app) as prod_client:
+        assert (
+            prod_client.get("/api/v1/health", headers={"Host": "devops.example.com"}).status_code
+            == 200
+        )
+        assert (
+            prod_client.get("/api/v1/health", headers={"Host": "evil.example.com"}).status_code
+            == 400
+        )
+        assert prod_client.get("/api/v1/health", headers={"Host": "api:8000"}).status_code == 400
+        # Internal container healthcheck (127.0.0.1) and private Prometheus scrape (Host: api) stay intact
+        with TestClient(prod_app, client=("127.0.0.1", 50000)) as loopback_client:
+            assert (
+                loopback_client.get(
+                    "/api/v1/health", headers={"Host": "127.0.0.1:8000"}
+                ).status_code
+                == 200
+            )
+        with TestClient(prod_app, client=("172.18.0.10", 50000)) as prom_client:
+            assert prom_client.get("/metrics", headers={"Host": "api:8000"}).status_code == 200
+
+
+def test_forwarded_headers_client_ip_scheme_and_rate_limiting(tmp_path: Path) -> None:
+    """Verify trusted proxy X-Forwarded-* preservation, spoof rejection, and per-IP rate limiting."""
+    import asyncio
+    import httpx
+    from fastapi import Request
+    from devops_ai.api.auth import get_client_ip
+
+    prod_settings = Settings(
+        app_env="production",
+        dashboard_db_path=str(tmp_path / "proxy_test.db"),
+        dashboard_session_secret=SecretStr("0123456789abcdef0123456789abcdef"),
+        dashboard_cookie_secure=True,
+        api_cors_origins=["https://devops.example.com"],
+        allowed_hosts=["devops.example.com"],
+        trusted_proxy_ips=["172.16.0.0/12"],
+        dashboard_login_rate_limit_attempts=2,
+        dashboard_login_rate_limit_window_seconds=60.0,
+    )
+    app = create_app(prod_settings)
+
+    @app.get("/_test/proxy-inspect")
+    def _proxy_inspect(request: Request) -> dict[str, str]:
+        return {"client_ip": get_client_ip(request), "scheme": request.url.scheme}
+
+    async def _exercise() -> None:
+        # 1. Trusted proxy (Docker bridge 172.18.0.5) preserves rightmost untrusted IP and https scheme
+        trusted_transport = httpx.ASGITransport(app=app, client=("172.18.0.5", 54321))
+        async with httpx.AsyncClient(
+            transport=trusted_transport, base_url="http://devops.example.com"
+        ) as trusted_client:
+            resp = await trusted_client.get(
+                "/_test/proxy-inspect",
+                headers={
+                    "Host": "devops.example.com",
+                    "X-Forwarded-For": "198.51.100.1, 203.0.113.50",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert resp.status_code == 200
+            assert resp.json() == {"client_ip": "203.0.113.50", "scheme": "https"}
+
+            # Per-IP rate limiting uses preserved client IP, not one shared Nginx bucket
+            for _ in range(2):
+                r1 = await trusted_client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "nonexistent", "password": "wrong-password-123"},
+                    headers={
+                        "Host": "devops.example.com",
+                        "Origin": "https://devops.example.com",
+                        "X-Forwarded-For": "203.0.113.50",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert r1.status_code == 401
+            r1_limited = await trusted_client.post(
+                "/api/v1/auth/login",
+                json={"username": "nonexistent", "password": "wrong-password-123"},
+                headers={
+                    "Host": "devops.example.com",
+                    "Origin": "https://devops.example.com",
+                    "X-Forwarded-For": "203.0.113.50",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert r1_limited.status_code == 429
+
+            # Different client IP through the same proxy is NOT rate-limited
+            r2 = await trusted_client.post(
+                "/api/v1/auth/login",
+                json={"username": "nonexistent", "password": "wrong-password-123"},
+                headers={
+                    "Host": "devops.example.com",
+                    "Origin": "https://devops.example.com",
+                    "X-Forwarded-For": "203.0.113.51",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert r2.status_code == 401
+
+        # 2. Untrusted peer (198.51.100.99) cannot spoof X-Forwarded-For or X-Forwarded-Proto
+        untrusted_transport = httpx.ASGITransport(app=app, client=("198.51.100.99", 54321))
+        async with httpx.AsyncClient(
+            transport=untrusted_transport, base_url="http://devops.example.com"
+        ) as untrusted_client:
+            spoof_resp = await untrusted_client.get(
+                "/_test/proxy-inspect",
+                headers={
+                    "Host": "devops.example.com",
+                    "X-Forwarded-For": "10.0.0.1",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert spoof_resp.status_code == 200
+            assert spoof_resp.json() == {"client_ip": "198.51.100.99", "scheme": "http"}
+
+    with TestClient(app):
+        asyncio.run(_exercise())

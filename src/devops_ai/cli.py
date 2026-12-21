@@ -3554,6 +3554,7 @@ def serve_api(
             host=bind_host,
             port=bind_port,
             workers=1,
+            proxy_headers=False,
             log_config=None,
         )
     except typer.Exit:

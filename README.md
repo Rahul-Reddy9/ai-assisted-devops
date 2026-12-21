@@ -1531,6 +1531,42 @@ docker compose -f docker-compose.fullstack.yml up -d
 - **Required secret:** `DASHBOARD_SESSION_SECRET` must be set to at least 32 characters for the `api` service.
 - **Optional scope:** The bridge is strictly optional and does not alter standalone `docker-compose.yml` or `docker-compose.fullstack.yml` behavior.
 
+### Optional Production TLS Overlay (`docker-compose.tls.yml`)
+
+To terminate HTTPS in front of the Nginx frontend (`Internet:80/443 → Caddy → frontend:8080 → api:8000`) using automatic Let's Encrypt certificates:
+
+```bash
+# Full-stack + TLS overlay (requires APP_DOMAIN, ACME_EMAIL, DASHBOARD_SESSION_SECRET, DASHBOARD_COOKIE_SECURE=true, HTTPS API_CORS_ORIGINS)
+docker compose -f docker-compose.fullstack.yml -f docker-compose.tls.yml up -d
+```
+
+- Only `caddy` publishes ports `80` and `443`; `frontend`, `api`, Prometheus, Alertmanager, and Grafana remain internal or loopback-bound (`127.0.0.1`, accessible via SSH tunnel).
+- Initial HSTS uses `Strict-Transport-Security: max-age=300` without `includeSubDomains` or `preload`. Caddy admin API is disabled (`admin off`), and certificates persist in `caddy_data` / `caddy_config`.
+
+#### Certificate Lifecycle & Expiry Monitoring
+
+- **How It Works & Compose Wiring:** `docker-compose.yml` forwards `TLS_MONITOR_TARGET` and `TLS_MONITOR_SNI_HOSTNAME` (defaulting to empty) to the `devops-ai` metrics service. When `TLS_MONITOR_TARGET` (e.g., `devops.example.com:443` or `caddy:443` with `TLS_MONITOR_SNI_HOSTNAME=devops.example.com`) is configured, `TLSCertificateMonitor` periodically performs a verified TLS handshake using Python's standard `ssl` library (`ssl.create_default_context()`) and exports metrics on `/metrics` (scraped by Prometheus). Leaving `TLS_MONITOR_TARGET` empty disables monitoring and emits no certificate series so unmonitored local deployments never false-alert.
+- **Exported TLS Metrics:**
+  - `devops_ai_tls_cert_probe_success{target}` (`1` = verified trusted certificate retrieved, `0` = probe failed or certificate expired).
+  - `devops_ai_tls_cert_expiry_timestamp_seconds{target}` (UTC Unix epoch timestamp of `notAfter`).
+  - `devops_ai_tls_cert_expiry_seconds_remaining{target}` (seconds remaining until `notAfter`; negative when expired).
+  - `devops_ai_tls_cert_expired{target}` (`1` = certificate failed verification specifically due to expiration, `0` = not expired or unknown).
+- **State Semantics & Stale-Data Safeguards:**
+  - **Healthy / Expiring:** `probe_success=1`, `expired=0`, fresh `expiry_timestamp_seconds` and `seconds_remaining`.
+  - **Expired Certificate:** Normal verification fails with `X509_V_ERR_CERT_HAS_EXPIRED`; a narrowly scoped diagnostic read extracts `notAfter` without weakening trust (`probe_success=0`, `expired=1`, negative `seconds_remaining`), triggering the critical expiry alert rather than a generic probe failure.
+  - **Untrusted / Hostname Mismatch / Connection Timeout:** Classified as probe failure (`probe_success=0`, `expired=0`), and `expiry_timestamp_seconds` / `seconds_remaining` series are removed so dashboards never present stale expiry numbers as current.
+  - **Monitoring Disabled:** No `devops_ai_tls_cert_*` series are emitted.
+- **Inspecting Certificate Expiry:**
+  - Prometheus / Grafana: query `devops_ai_tls_cert_expiry_seconds_remaining / 86400` (filter by `devops_ai_tls_cert_probe_success == 1` or `devops_ai_tls_cert_expired == 1`).
+  - Direct TLS check: `openssl s_client -connect <APP_DOMAIN>:443 -servername <APP_DOMAIN> </dev/null 2>/dev/null | openssl x509 -noout -dates`.
+- **Caddy Automatic Renewal:** Caddy automatically renews Let's Encrypt certificates when roughly two-thirds of their lifetime has elapsed (~30 days before expiry for 90-day certificates) and persists state in `caddy_data`.
+- **Alert Thresholds & Response:**
+  - **Warning (`DevOpsAITLSCertificateExpiringSoon`, `< 14 days` and `>= 3 days`, `for: 5m`):** Automatic renewal has likely been delayed. Inspect `docker compose logs caddy` for ACME challenge errors, verify DNS A/AAAA records, and confirm ports `80` and `443` are reachable.
+  - **Critical (`DevOpsAITLSCertificateExpiryCritical`, `< 3 days` or `expired == 1`, `for: 5m`):** Immediate action required. Inspect `caddy` health, `caddy_data` disk space, and Let's Encrypt rate limits; restart `caddy` only after resolving the underlying DNS/firewall/ACME issue.
+  - **Probe Failure (`DevOpsAITLSCertificateProbeFailed`, `probe_success == 0` and `expired == 0`, `for: 5m`):** Connectivity, timeout, untrusted CA, or hostname mismatch prevented verification; expiry cannot be confirmed until restored.
+- **Safe Recovery Guidance:** Never delete the `caddy_data` volume during routine troubleshooting, as doing so discards existing certificates and risks Let's Encrypt rate limits.
+- **Full Production Networking, TLS, Security, Backup & Readiness Runbook:** See [docs/runbooks/production-tls-and-networking.md](docs/runbooks/production-tls-and-networking.md), [docs/ALERTING_RUNBOOKS.md](docs/ALERTING_RUNBOOKS.md), and [docs/runbooks/operations-backup-recovery.md](docs/runbooks/operations-backup-recovery.md).
+
 ### Local Access URLs
 
 - **Dashboard UI:** `http://127.0.0.1:3001/` (`/ci-cd`, `/finops`, `/knowledge`, `/overview`)

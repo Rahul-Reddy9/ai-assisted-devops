@@ -207,6 +207,7 @@ jobs:
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.fullstack.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml config --quiet
+          APP_DOMAIN=devops.example.com ACME_EMAIL=ops@example.com docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml -f docker-compose.tls.yml config --quiet
 
       - name: Validate Prometheus & Alertmanager Configurations
         run: |

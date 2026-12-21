@@ -1,0 +1,45 @@
+# Copyright 2026 Rahul Reddy
+# Licensed under the Apache License, Version 2.0
+# Optional Compose Overlay: Caddy TLS Reverse Proxy for Production HTTPS
+# Usage:
+#   docker compose -f docker-compose.fullstack.yml -f docker-compose.tls.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.fullstack.yml -f docker-compose.monitoring-bridge.yml -f docker-compose.tls.yml up -d
+
+services:
+  caddy:
+    image: caddy:2.9.1-alpine
+    container_name: devops-ai-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - APP_DOMAIN=${APP_DOMAIN:?APP_DOMAIN must be set for TLS termination}
+      - ACME_EMAIL=${ACME_EMAIL:?ACME_EMAIL must be set for Let's Encrypt ACME}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    cpus: "0.25"
+    mem_limit: 128m
+    mem_reservation: 32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - devops-ai-fullstack
+
+volumes:
+  caddy_data:
+  caddy_config:

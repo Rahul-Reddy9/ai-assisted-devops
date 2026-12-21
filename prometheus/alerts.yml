@@ -53,3 +53,32 @@ groups:
         annotations:
           summary: "High FastAPI HTTP 5xx error rate"
           description: "Sustained FastAPI HTTP 5xx server-error rate exceeded 5% over the last 5 minutes with at least 10 total requests (current ratio: {{ $value }})."
+
+  - name: devops_ai_tls_certificates
+    rules:
+      - alert: DevOpsAITLSCertificateExpiringSoon
+        expr: devops_ai_tls_cert_probe_success == 1 and devops_ai_tls_cert_expiry_seconds_remaining < 1209600 and devops_ai_tls_cert_expiry_seconds_remaining >= 259200
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS certificate expires in less than 14 days"
+          description: "The TLS certificate for target {{ $labels.target }} has {{ $value | humanizeDuration }} remaining (below 14 days). Verify Caddy automatic ACME renewal logs and DNS/port 80-443 reachability."
+
+      - alert: DevOpsAITLSCertificateExpiryCritical
+        expr: (devops_ai_tls_cert_probe_success == 1 and devops_ai_tls_cert_expiry_seconds_remaining < 259200) or devops_ai_tls_cert_expired == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS certificate expired or expires in less than 3 days"
+          description: "The TLS certificate for target {{ $labels.target }} is expired or has less than 3 days remaining. Immediate action required: inspect Caddy logs, ACME challenge reachability, and rate limits."
+
+      - alert: DevOpsAITLSCertificateProbeFailed
+        expr: devops_ai_tls_cert_probe_success == 0 and devops_ai_tls_cert_expired == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS certificate probe failed"
+          description: "TLS certificate expiry probe for target {{ $labels.target }} failed for more than 5 minutes (connectivity, timeout, or non-expiry verification failure). Certificate expiry cannot be verified until restored."

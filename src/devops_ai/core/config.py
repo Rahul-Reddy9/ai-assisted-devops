@@ -492,6 +492,22 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://127.0.0.1:3001", "http://localhost:3001"],
         description="Trusted browser origins for CORS and CSRF origin checks",
     )
+    allowed_hosts: List[str] = Field(
+        default_factory=list,
+        description="Trusted Host header values (derived from API_CORS_ORIGINS if omitted in production)",
+    )
+    trusted_proxy_ips: List[str] = Field(
+        default_factory=list,
+        description="Trusted reverse-proxy IPs/CIDRs allowed to supply X-Forwarded-For and X-Forwarded-Proto",
+    )
+    tls_monitor_target: Optional[str] = Field(
+        default=None,
+        description="Optional TLS endpoint ('host' or 'host:port') to probe for certificate expiry",
+    )
+    tls_monitor_sni_hostname: Optional[str] = Field(
+        default=None,
+        description="Optional SNI hostname override when probing an internal TLS proxy such as caddy:443",
+    )
     dashboard_db_path: str = Field(
         default=".devops_ai/dashboard.db",
         description="Local SQLite file path for dashboard users, sessions, jobs, and audit logs",
@@ -712,12 +728,119 @@ class Settings(BaseSettings):
                 cleaned.append(validated.rstrip("/"))
         return cleaned
 
+    @field_validator("allowed_hosts")
+    @classmethod
+    def validate_allowed_hosts(cls, hosts: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        for raw_host in hosts:
+            if not isinstance(raw_host, str) or not raw_host.strip():
+                raise ValueError("ALLOWED_HOSTS entries must be non-empty hostnames.")
+            host = raw_host.strip().lower()
+            if "*" in host:
+                raise ValueError("Wildcards are not allowed in ALLOWED_HOSTS.")
+            if any(ch in host for ch in ("://", "/", "?", "#", "@", " ", "\t", "\r", "\n")):
+                raise ValueError(f"Malformed hostname in ALLOWED_HOSTS: {raw_host!r}")
+            # Reject explicit port suffixes (Starlette TrustedHostMiddleware matches host without port)
+            if ":" in host and not (host.startswith("[") and host.endswith("]")):
+                raise ValueError(f"ALLOWED_HOSTS entries must not include ports: {raw_host!r}")
+            if not re.fullmatch(r"(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)", host):
+                raise ValueError(f"Invalid hostname in ALLOWED_HOSTS: {raw_host!r}")
+            if host not in cleaned:
+                cleaned.append(host)
+        return cleaned
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, proxies: List[str]) -> List[str]:
+        import ipaddress
+
+        cleaned: List[str] = []
+        for raw_proxy in proxies:
+            if not isinstance(raw_proxy, str) or not raw_proxy.strip():
+                raise ValueError(
+                    "TRUSTED_PROXY_IPS entries must be non-empty IP addresses or CIDRs."
+                )
+            proxy = raw_proxy.strip()
+            if "*" in proxy:
+                raise ValueError("Wildcards are not allowed in TRUSTED_PROXY_IPS.")
+            try:
+                if "/" in proxy:
+                    normalized = str(ipaddress.ip_network(proxy, strict=False))
+                else:
+                    normalized = str(ipaddress.ip_address(proxy))
+            except ValueError as exc:
+                raise ValueError(f"Invalid IP or CIDR in TRUSTED_PROXY_IPS: {raw_proxy!r}") from exc
+            if normalized not in cleaned:
+                cleaned.append(normalized)
+        return cleaned
+
+    @field_validator("tls_monitor_target")
+    @classmethod
+    def validate_tls_monitor_target(cls, value: Optional[str]) -> Optional[str]:
+        """Validate optional TLS_MONITOR_TARGET format ('host' or 'host:port')."""
+        if value is None or not value.strip():
+            return None
+        from devops_ai.observability.tls_monitor import parse_tls_target
+
+        parsed = parse_tls_target(value)
+        return parsed[2] if parsed is not None else None
+
+    @field_validator("tls_monitor_sni_hostname")
+    @classmethod
+    def validate_tls_monitor_sni_hostname(cls, value: Optional[str]) -> Optional[str]:
+        """Validate optional TLS_MONITOR_SNI_HOSTNAME format."""
+        from devops_ai.observability.tls_monitor import parse_sni_hostname
+
+        return parse_sni_hostname(value)
+
+    def get_effective_allowed_hosts(self) -> List[str]:
+        """Return effective TrustedHostMiddleware allowlist for the active environment."""
+        if self.app_env == "production":
+            if self.allowed_hosts:
+                return list(self.allowed_hosts)
+            derived: List[str] = []
+            for origin in self.api_cors_origins:
+                hostname = urllib.parse.urlsplit(origin).hostname
+                if hostname:
+                    norm = hostname.lower()
+                    if norm not in derived:
+                        derived.append(norm)
+            return derived
+
+        dev_hosts: List[str] = ["localhost", "127.0.0.1", "[::1]", "testserver"]
+        for host in self.allowed_hosts:
+            if host not in dev_hosts:
+                dev_hosts.append(host)
+        for origin in self.api_cors_origins:
+            hostname = urllib.parse.urlsplit(origin).hostname
+            if hostname:
+                norm = hostname.lower()
+                if norm not in dev_hosts:
+                    dev_hosts.append(norm)
+        return dev_hosts
+
     @model_validator(mode="after")
     def validate_production_security_settings(self) -> "Settings":
-        """Enforce safe CORS, cookie transport, and Grafana credentials in production mode."""
+        """Enforce safe CORS, host allowlist, cookie transport, and Grafana credentials in production mode."""
         if self.app_env == "production":
             if not self.api_cors_origins:
                 raise ValueError("API_CORS_ORIGINS must not be empty when APP_ENV=production.")
+            internal_service_hosts = {
+                "api",
+                "frontend",
+                "prometheus",
+                "grafana",
+                "alertmanager",
+                "caddy",
+                "devops-ai",
+            }
+            disallowed_internal = internal_service_hosts & set(self.allowed_hosts)
+            if disallowed_internal:
+                raise ValueError(
+                    f"Internal service names are not allowed in ALLOWED_HOSTS in production: {sorted(disallowed_internal)}"
+                )
+            if not self.get_effective_allowed_hosts():
+                raise ValueError("ALLOWED_HOSTS must not be empty when APP_ENV=production.")
             has_https_origin = any(
                 origin.lower().startswith("https://") for origin in self.api_cors_origins
             )
